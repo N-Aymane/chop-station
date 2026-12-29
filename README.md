@@ -1,0 +1,76 @@
+# Chop Station
+
+Chop Station is a native JUCE sampler instrument that turns imported audio into playable slices, with optional offline AI separation into drums, bass, vocals and other instruments. Windows x64 VST3 is the first tested build target, with a standalone application for local development. macOS VST3 and AU are configured for later platform builds.
+
+![Chop Station Windows editor and stem mixer](docs/chop-station-preview.png)
+
+## Features
+
+- WAV and MP3 import, waveform zoom, tempo/key estimates, and smart, equal-grid or manual slicing.
+- Four banks of 16 pads, MIDI Learn, velocity and full-level modes, and 32 preallocated stereo voices.
+- Per-pad playback mode, choke group, pitch, granular stretch, filter, drive, envelope, volume, pan and output routing.
+- Offline four-stem separation with a locally packaged full-precision HTDemucs model.
+- Embedded audio, separated stems and pad settings in DAW state and portable `.chop` presets.
+- Raw WAV slice export and recorded MIDI performance export.
+
+## Build on Windows
+
+Use Visual Studio 2022 with the Desktop development with C++ workload and Windows SDK, CMake 3.22 or newer, and Git. The CMake project uses JUCE 8.0.12 from `dependencies/JUCE` when present, otherwise it fetches that version.
+
+For a build with offline AI stems, run the optional dependency setup first. The script downloads the pinned model and runtime and verifies the published SHA-256 checksums.
+
+```powershell
+pwsh -File scripts/fetch-ai-dependencies.ps1
+```
+
+```powershell
+cmake -S . -B build -G "Visual Studio 17 2022" -A x64
+cmake --build build --config Release --target ChopStation_VST3 ChopStation_Standalone ChopStationSmoke --parallel 1 -- /nr:false /p:MultiProcessorCompilation=true /p:CL_MPCount=6
+ctest --test-dir build -C Release --output-on-failure
+```
+
+The VST3 is generated under `build/ChopStation_artefacts/Release/VST3/Chop Station.vst3`. Copy the entire bundle to a VST3 directory scanned by FL Studio and rescan plugins. The standalone executable is under `build/ChopStation_artefacts/Release/Standalone`.
+
+### Offline stems
+
+The optional local AI build uses the ONNX Runtime 1.23.2 x64 distribution at `dependencies/onnxruntime-win-x64-1.23.2` and the verified HTDemucs model at `dependencies/models/htdemucs.onnx`. CMake packages the native runtime and full-precision model beside each plugin binary. Override `CHOP_ONNX_ROOT` and `CHOP_STEM_MODEL` for other installations. A sampler-only build is also supported when the runtime headers are absent. See [model attribution](MODEL-NOTICE.md).
+
+## Workflow
+
+1. Drop a WAV or MP3 onto the editor or select **Import audio**. Import and analysis run in the background.
+2. Choose Smart or Grid chop, change the grid count or sensitivity, or use Manual. Drag an interior marker to move it. Right-click the waveform to add or delete a marker. Zero-crossing snap defaults to on.
+3. Play the active bank of pads with the mouse or MIDI notes 36–51. Use **MIDI learn** for custom controller notes, or select a controller template. Shift-drag a pad to export its raw WAV slice.
+4. Set the selected pad's playback mode, reverse, pitch, stretch, filter, choke group, envelope, level, pan or stereo output.
+5. Record MIDI performance, stop recording and drag the MIDI handle into a compatible host.
+6. Save the FL Studio project. The instrument embeds the source audio and pad state in its plugin state so subsequent loads can restore the sample without its original path.
+7. Use **Preset** to save or load a self-contained `.chop` instrument preset.
+8. With the local stem model installed, select **Split stems**. Wait for the background job, then focus Drums, Bass, Vocals or Other. Re-chop the focused audio or assign a stem to an individual pad using its context menu. Stem gain, solo and mute affect playback, and the separated audio is embedded in the session.
+
+## Verification checklist
+
+- Scan the VST3 in FL Studio and verify audio from the piano roll and mouse pads.
+- Import WAV and MP3 fixtures, compare chop timing, adjust markers, and listen for boundary clicks.
+- Verify gate, one-shot, choke groups, MIDI learn, all four banks and enabled stereo outputs.
+- Save and reopen a project after moving the original file.
+- Measure audio callback performance and slicing speed with a representative sample on the target hardware.
+- Test WAV and MIDI drag-out in FL Studio. MIDI export depends on host support for external file dragging.
+
+## Scope and limitations
+
+The implementation provides the core sampler, slice analysis, editor and local four-stem engine when the model is packaged. Automatic tempo/key estimation and granular stretch are initial implementations and require listening and accuracy validation. The current importer rejects audio over 48 million samples per channel to bound embedded state size. Stem separation supports clips up to five minutes at 44.1 kHz, with an additional bound on original sample count for state safety. Controller mappings are templates and can be adjusted using MIDI Learn.
+
+The full-precision HTDemucs model runs on CPU. Processing time depends on hardware and clip length. Musical stem quality and FL Studio behavior require listening and DAW testing with representative user samples. macOS installation packages require a separate Apple build environment.
+
+## Local validation
+
+The Windows x64 release was built with MSVC 2022 and passed pluginval strictness level 5. The core smoke test checks WAV import, MIDI playback, 16/32-pad slicing, marker edits and embedded state. An additional MP3 test verified decoded audio. Two 30-second synthetic impulse-fixture runs completed offline with four aligned stems in 47.1–50.3 seconds on an Intel Core i5-11400H. The result was finite, played through MIDI, and restored from embedded project state. The normalized stem-sum RMS error against the synthetic fixture was 0.668; this nonmusical signal is outside the model's intended music domain, so it is not an evaluation of musical isolation quality.
+
+## Documentation
+
+- [Technical architecture](docs/architecture.md)
+- [Validation results and reproducible tests](docs/validation.md)
+- [Model attribution](MODEL-NOTICE.md)
+
+## Licensing and dependencies
+
+The Chop Station source is publicly available for inspection. A project-level license has not been selected. JUCE is available under its [AGPLv3 and commercial licensing options](https://juce.com/get-juce/). ONNX Runtime and HTDemucs retain their respective upstream licenses; the model attribution and Demucs license are included in this repository.

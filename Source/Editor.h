@@ -1,0 +1,53 @@
+#pragma once
+#include "Processor.h"
+
+namespace chop
+{
+class Editor final : public juce::AudioProcessorEditor, private juce::Timer, public juce::FileDragAndDropTarget, public juce::DragAndDropContainer
+{
+public:
+    explicit Editor(Processor&);
+    ~Editor() override;
+    void paint(juce::Graphics&) override;
+    void resized() override;
+    bool isInterestedInFileDrag(const juce::StringArray&) override;
+    void filesDropped(const juce::StringArray&, int, int) override;
+    void mouseDown(const juce::MouseEvent&) override;
+    void mouseDrag(const juce::MouseEvent&) override;
+    void mouseUp(const juce::MouseEvent&) override;
+private:
+    void timerCallback() override;
+    void browse();
+    void layoutControls();
+    void syncInspector();
+    void setMode(ChopMode, int count = 16);
+    void paintWaveform(juce::Graphics&, const State&);
+    void paintPads(juce::Graphics&, const State&);
+    void paintPanel(juce::Graphics&, juce::Rectangle<int>, juce::String);
+    int hitPad(juce::Point<int>) const;
+    void selectPad(int);
+    void toggle(juce::TextButton&, bool);
+    Processor& processor;
+    juce::LookAndFeel_V4 theme;
+    juce::TextButton open {"Import audio"}, half {"1/2"}, twice {"x2"}, sync {"DAW sync"}, level {"Full level"}, learn {"MIDI learn"};
+    juce::TextButton preset {"Preset"};
+    juce::TextButton split {"Split stems"}, original {"Original mix"};
+    std::array<juce::TextButton,4> stemFocus, stemSolo, stemMute;
+    std::array<juce::Slider,4> stemLevel;
+    juce::TextButton smart {"Smart chop"}, grid {"Grid chop"}, manual {"Manual"}, snap {"Zero snap"}, rechop {"Re-chop"}, zoomOut {"-"}, zoomIn {"+"};
+    juce::TextButton reverse {"Reverse"}, gate {"Gate"}, exportAudio {"Export WAV"}, record {"Record MIDI"}, exportMidi {"Drag MIDI"};
+    std::array<juce::TextButton,4> banks;
+    juce::ComboBox gridCount, filter, choke, routing, controller;
+    juce::Slider bpm, sensitivity, scroll;
+    struct Knob { juce::Slider slider; juce::Label label; };
+    std::array<Knob, 10> knobs;
+    std::unique_ptr<juce::FileChooser> chooser;
+    juce::Rectangle<int> waveArea, padArea, inspectorArea, toolbarArea;
+    std::array<juce::Rectangle<int>, 16> rectangles;
+    std::shared_ptr<const State> lastState;
+    int selected = 0, pressed = -1, marker = -1;
+    bool exporting = false;
+    float zoom = 1.0f;
+    JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(Editor)
+};
+}

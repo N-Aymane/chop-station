@@ -1,0 +1,132 @@
+#pragma once
+#include "SliceAnalysis.h"
+#include "StemSeparation.h"
+#include <atomic>
+#include <memory>
+#include <mutex>
+
+namespace chop
+{
+struct Pad
+{
+    int start = 0, end = 0, note = 36, choke = 0, output = 0, source = 0;
+    float pitch = 0, fine = 0, stretch = 1, gain = 0.85f, pan = 0, drive = 0;
+    float cutoff = 18000, resonance = 0.707f, attack = 0.002f, release = 0.005f;
+    bool reverse = false, gate = false;
+    int filter = 0;
+};
+struct State
+{
+    std::shared_ptr<const AudioSource> source;
+    StemSources stems;
+    std::array<float,4> stemVolume{1,1,1,1};
+    std::array<bool,4> stemSolo{}, stemMute{};
+    int focus = 0;
+    uint64_t sourceGeneration = 0;
+    std::array<Pad, 64> pads;
+    int bank = 0, count = 16;
+    double bpm = 120;
+    float sensitivity = 0.5f;
+    bool snap = true, fullLevel = false, sync = false;
+    ChopMode mode = ChopMode::smart;
+    State() { for (int i = 0; i < 64; ++i) pads[static_cast<size_t>(i)].note = 36 + i % 16; }
+    const AudioSource* audioFor(int id) const { return id == 0 ? source.get() : (id >= 1 && id <= 4 ? stems[static_cast<size_t>(id-1)].get() : nullptr); }
+    const AudioSource* focusedAudio() const { return audioFor(focus); }
+};
+
+class Processor final : public juce::AudioProcessor
+{
+public:
+    Processor();
+    ~Processor() override;
+    void prepareToPlay(double, int) override;
+    void releaseResources() override;
+    void processBlock(juce::AudioBuffer<float>&, juce::MidiBuffer&) override;
+    bool isBusesLayoutSupported(const BusesLayout&) const override;
+    juce::AudioProcessorEditor* createEditor() override;
+    bool hasEditor() const override { return true; }
+    const juce::String getName() const override { return "Chop Station"; }
+    bool acceptsMidi() const override { return true; }
+    bool producesMidi() const override { return false; }
+    bool isMidiEffect() const override { return false; }
+    double getTailLengthSeconds() const override { return 0.1; }
+    int getNumPrograms() override { return 1; }
+    int getCurrentProgram() override { return 0; }
+    void setCurrentProgram(int) override {}
+    const juce::String getProgramName(int) override { return "Init"; }
+    void changeProgramName(int, const juce::String&) override {}
+    void getStateInformation(juce::MemoryBlock&) override;
+    void setStateInformation(const void*, int) override;
+
+    std::shared_ptr<const State> snapshot() const;
+    void update(const std::function<void(State&)>& mutate);
+    void importFile(const juce::File&);
+    void separateStems(const juce::File& model = defaultStemModel());
+    void cancelSeparation();
+    bool isSeparating() const { return separating.load(); }
+    float separationProgress() const { return stemProgress.load(); }
+    void rechop();
+    void moveBoundary(int pad, int sample);
+    void addBoundary(int sample);
+    void removeBoundary(int pad);
+    void triggerPad(int pad, bool down);
+    void learn(int pad) { learnPad.store(pad); }
+    void applyMidiLearn();
+    juce::String statusText() const;
+    juce::File exportPad(int pad) const;
+    juce::File exportMidi() const;
+    void setRecording(bool enabled) { recordRequested.store(enabled); }
+    bool isRecording() const { return recordRequested.load(); }
+    bool padActive(int pad) const { return activePads[static_cast<size_t>(pad)].load(); }
+    float level() const { return peak.load(); }
+    int playhead() const { return currentSample.load(); }
+    bool importing() const { return busy.load(); }
+    int learning() const { return learnPad.load(); }
+
+private:
+    struct Voice
+    {
+        const AudioSource* source = nullptr;
+        Pad settings;
+        int pad = -1, note = -1;
+        double position = 0, step = 1, elapsed = 0, duration = 0;
+        float velocity = 1, releaseGain = 1, envelope = 0, filterL = 0, filterR = 0, bandL = 0, bandR = 0;
+        bool releasing = false;
+    };
+    struct Event { int pad; bool down; };
+    struct RecordedNote { int note = 0, velocity = 0; double seconds = 0; };
+    void publish(std::shared_ptr<State>);
+    void startVoice(const State&, int pad, int note, float velocity);
+    void stopVoice(int note, int pad = -1);
+    void render(const State&, juce::AudioBuffer<float>&, int start, int count);
+    void assignSlices(State&);
+    void recordNote(int note, int velocity, int offset);
+
+    mutable std::mutex stateMutex;
+    std::shared_ptr<State> current;
+    std::vector<std::shared_ptr<State>> retired;
+    std::atomic<const State*> realtime { nullptr }, hazard { nullptr };
+    juce::ThreadPool workers { 1 };
+    std::atomic<bool> busy { false };
+    std::atomic<bool> separating { false };
+    std::atomic<float> stemProgress { 0 };
+    std::atomic<uint64_t> separationGeneration { 0 };
+    std::atomic<uint64_t> importGeneration { 0 };
+    mutable std::mutex statusMutex;
+    juce::String status = "Drop a WAV or MP3 to begin";
+    std::array<Voice, 32> voices;
+    std::array<std::atomic<bool>, 64> activePads{};
+    std::array<Event, 256> events{};
+    std::atomic<unsigned> eventRead { 0 }, eventWrite { 0 };
+    std::atomic<int> learnPad { -1 }, learnedNote { -1 }, currentSample { -1 };
+    std::atomic<float> peak { 0 };
+    std::array<RecordedNote, 8192> recordedNotes{};
+    std::atomic<int> recordedCount { 0 };
+    std::atomic<bool> recordRequested { false }, recordActive { false };
+    int64_t recordClock = 0;
+    std::atomic<double> recordedTempo { 120.0 };
+    double sampleRate = 44100, hostTempo = 120;
+    uint64_t playingGeneration = 0;
+    JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(Processor)
+};
+}
