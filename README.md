@@ -4,6 +4,8 @@ Chop Station is a native JUCE sampler instrument that turns imported audio into 
 
 ![Chop Station Windows editor and stem mixer](docs/chop-station-preview.png)
 
+**[Watch the real-music AI demonstration](https://github.com/N-Aymane/chop-station/releases/download/v0.1.0/Chop-Station-AI-Test-1921.mp4)** · [Download the Windows VST3 release](https://github.com/N-Aymane/chop-station/releases/tag/v0.1.0)
+
 ## Features
 
 - WAV and MP3 import, waveform zoom, tempo/key estimates, and smart, equal-grid or manual slicing.
@@ -64,6 +66,23 @@ The full-precision HTDemucs model runs on CPU. Processing time depends on hardwa
 ## Local validation
 
 The Windows x64 release was built with MSVC 2022 and passed pluginval strictness level 5. The core smoke test checks WAV import, MIDI playback, 16/32-pad slicing, marker edits and embedded state. An additional MP3 test verified decoded audio. Two 30-second synthetic impulse-fixture runs completed offline with four aligned stems in 47.1–50.3 seconds on an Intel Core i5-11400H. The result was finite, played through MIDI, and restored from embedded project state. The normalized stem-sum RMS error against the synthetic fixture was 0.668; this nonmusical signal is outside the model's intended music domain, so it is not an evaluation of musical isolation quality.
+
+### Real-music AI test
+
+The released processor and editor were tested with a 30-second MP3 excerpt of Daisy Martin and the Tampa Blue Jazz Band's 1921 recording of [Keep On Going](https://commons.wikimedia.org/wiki/File:Keep_on_Going_-_Daisy_Martin_(1921).mp3), identified by Wikimedia Commons as a public-domain sound recording in the United States.
+
+| Measurement | Result |
+| --- | --- |
+| Input | 30.04 seconds, 44.1 kHz stereo MP3 excerpt |
+| Offline CPU separation | 44.25 seconds on Intel Core i5-11400H |
+| Output | Four aligned stereo stems with finite samples |
+| Relative stem-sum RMS error | 1.32% |
+| Isolated-stem MIDI playback | Passed |
+| Embedded audio and stem state restore | Passed |
+
+The model output contained much stronger vocals and accompaniment than drums or bass, which were very faint in this historical recording. The stem-sum error measures consistency of the combined output with the input. Separation accuracy across different music styles still requires a larger listening evaluation.
+
+The [52-second demonstration video](https://github.com/N-Aymane/chop-station/releases/download/v0.1.0/Chop-Station-AI-Test-1921.mp4) includes actual JUCE editor captures, the original mix, individual model outputs and a MIDI-triggered chop performance.
 
 ## Documentation
 

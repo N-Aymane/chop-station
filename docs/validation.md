@@ -42,6 +42,25 @@ The benchmark runs a 30-second synthetic impulse fixture through the bundled ful
 
 On an Intel Core i5-11400H (6 cores, 12 logical processors), two runs took 47.1–50.3 seconds. The relative RMS error against the original impulse fixture after summing the stems was 0.668. The fixture is a synthetic signal outside the model's intended musical domain. These numbers establish integration behavior and reference CPU timing; musical isolation and artifact quality still require representative listening tests.
 
+## Real-music AI benchmark
+
+The second test used the actual released processor and editor with a public-domain 1921 recording of [Keep On Going by Daisy Martin with Tampa Blue Jazz Band](https://commons.wikimedia.org/wiki/File:Keep_on_Going_-_Daisy_Martin_(1921).mp3). A 30-second excerpt starting 25 seconds into the recording was converted to a 44.1 kHz stereo MP3 before import. The decoded duration was 30.04 seconds.
+
+| Measurement | Result |
+| --- | --- |
+| CPU inference and stem analysis | 44.25 seconds |
+| Detected tempo | 117 BPM (estimate) |
+| Detected key | D# minor (estimate) |
+| Stem count and alignment | 4, aligned stereo buffers |
+| Relative RMS stem-sum error | 0.0132 (1.32%) |
+| Finite output samples | Passed |
+| MIDI pad audio render | Passed |
+| Embedded state restore | Passed |
+
+The model output RMS levels were 0.02469 for vocals, 0.01496 for other, 0.000405 for drums and 0.0000357 for bass. The low drum and bass levels are specific to this vintage source and the model's assignments. The relative RMS error describes how closely the summed stems reconstruct the original signal; isolated-source quality requires listening against known references across a wider sample set.
+
+[View the 52-second video on the v0.1.0 release](https://github.com/N-Aymane/chop-station/releases/download/v0.1.0/Chop-Station-AI-Test-1921.mp4). It presents the original recording, real separation progress, isolated audio and sampler output with actual JUCE editor captures.
+
 ## Outstanding host and quality checks
 
 - FL Studio plugin scanning, piano-roll playback, mixer-bus routing, MIDI/WAV drag-out and FLP recall.
