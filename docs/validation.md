@@ -12,6 +12,9 @@
 | Core CTest smoke test | Passed |
 | MP3 fixture | Import and non-silent decode passed |
 | Four-stem inference | Four aligned finite stereo buffers, MIDI playback and embedded state restore passed |
+| Windows installer | Installed successfully into Program Files and the standard VST3 directory, without a restart |
+| Installed standalone | Launched successfully with a responsive main window |
+| Installed VST3 | Pluginval strictness level 5 passed from the system VST3 directory |
 
 ## Run the core tests
 

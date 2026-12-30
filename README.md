@@ -4,7 +4,20 @@ Chop Station is a native JUCE sampler instrument that turns imported audio into 
 
 ![Chop Station Windows editor and stem mixer](docs/chop-station-preview.png)
 
-**[Watch the real-music AI demonstration](https://github.com/N-Aymane/chop-station/releases/download/v0.1.0/Chop-Station-AI-Test-1921.mp4)** · [Download the Windows VST3 release](https://github.com/N-Aymane/chop-station/releases/tag/v0.1.0)
+**[Download the Windows installer (.exe)](https://github.com/N-Aymane/chop-station/releases/download/v0.1.0/ChopStation-Windows-x64-Setup.exe)** · [Watch the real-music AI demonstration](https://github.com/N-Aymane/chop-station/releases/download/v0.1.0/Chop-Station-AI-Test-1921.mp4)
+
+## Install on Windows
+
+1. Download and run **ChopStation-Windows-x64-Setup.exe** from the [v0.1.0 release](https://github.com/N-Aymane/chop-station/releases/tag/v0.1.0).
+2. Complete the installation. It installs the standalone app, offline AI model and runtime, and the VST3 into `C:\Program Files\Common Files\VST3`.
+3. Open **Chop Station** from the Windows Start menu, or load the instrument in your DAW.
+
+The installer includes the Visual C++ runtime prerequisite and installs it automatically if required. End users do not need Visual Studio, CMake, Python, Git or an internet connection to run the installed sampler and stem engine.
+
+- **FL Studio:** open **Options > Manage Plugins**, then **Find installed plugins**. Search for Chop Station in the instrument list. [FL Studio plugin installation guide](https://www.image-line.com/fl-studio-learning-content/fl-studio-online-manual/html/basics_externalplugins.htm)
+- **Ableton Live:** enable the **VST3 Plug-In System Folders** option in Settings/Preferences > Plug-Ins, rescan if needed, then find Chop Station in the Plug-Ins browser. [Ableton Windows VST guide](https://help.ableton.com/hc/en-us/articles/209071729-Using-VST-plug-ins-on-Windows)
+
+The ZIP release asset remains available for manual VST3 installation.
 
 ## Features
 
@@ -32,6 +45,16 @@ ctest --test-dir build -C Release --output-on-failure
 ```
 
 The VST3 is generated under `build/ChopStation_artefacts/Release/VST3/Chop Station.vst3`. Copy the entire bundle to a VST3 directory scanned by FL Studio and rescan plugins. The standalone executable is under `build/ChopStation_artefacts/Release/Standalone`.
+
+### Build the Windows installer
+
+Developers can reproduce the installer after building both Release targets with the AI dependencies installed. Install [Inno Setup 6](https://jrsoftware.org/isinfo.php), download the signed [Microsoft x64 redistributable](https://aka.ms/vc14/vc_redist.x64.exe) to `dependencies/vc_redist.x64.exe`, and run:
+
+```powershell
+pwsh -File scripts/build-windows-installer.ps1
+```
+
+The build outputs `build/installer/ChopStation-Windows-x64-Setup.exe`. This installer packages both Release targets, their model and runtime files, a Start menu shortcut, an optional desktop shortcut, and an uninstaller.
 
 ### Offline stems
 
