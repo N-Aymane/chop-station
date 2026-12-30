@@ -1,14 +1,16 @@
 # Chop Station
 
+<img src="assets/chop-station-icon.png" width="112" alt="Chop Station application icon">
+
 Chop Station is a native JUCE sampler instrument that turns imported audio into playable slices, with optional offline AI separation into drums, bass, vocals and other instruments. Windows x64 VST3 is the first tested build target, with a standalone application for local development. macOS VST3 and AU are configured for later platform builds.
 
 ![Chop Station Windows editor and stem mixer](docs/chop-station-preview.png)
 
-**[Download the Windows installer (.exe)](https://github.com/N-Aymane/chop-station/releases/download/v0.1.0/ChopStation-Windows-x64-Setup.exe)** · [Watch the real-music AI demonstration](https://github.com/N-Aymane/chop-station/releases/download/v0.1.0/Chop-Station-AI-Test-1921.mp4)
+**[Download the Windows installer (.exe)](https://github.com/N-Aymane/chop-station/releases/latest/download/ChopStation-Windows-x64-Setup.exe)** · [Watch the real-music AI demonstration](https://github.com/N-Aymane/chop-station/releases/download/v0.1.0/Chop-Station-AI-Test-1921.mp4)
 
 ## Install on Windows
 
-1. Download and run **ChopStation-Windows-x64-Setup.exe** from the [v0.1.0 release](https://github.com/N-Aymane/chop-station/releases/tag/v0.1.0).
+1. Download and run **ChopStation-Windows-x64-Setup.exe** from the [latest release](https://github.com/N-Aymane/chop-station/releases/latest).
 2. Complete the installation. It installs the standalone app, offline AI model and runtime, and the VST3 into `C:\Program Files\Common Files\VST3`.
 3. Open **Chop Station** from the Windows Start menu, or load the instrument in your DAW.
 
@@ -17,7 +19,7 @@ The installer includes the Visual C++ runtime prerequisite and installs it autom
 - **FL Studio:** open **Options > Manage Plugins**, then **Find installed plugins**. Search for Chop Station in the instrument list. [FL Studio plugin installation guide](https://www.image-line.com/fl-studio-learning-content/fl-studio-online-manual/html/basics_externalplugins.htm)
 - **Ableton Live:** enable the **VST3 Plug-In System Folders** option in Settings/Preferences > Plug-Ins, rescan if needed, then find Chop Station in the Plug-Ins browser. [Ableton Windows VST guide](https://help.ableton.com/hc/en-us/articles/209071729-Using-VST-plug-ins-on-Windows)
 
-The ZIP release asset remains available for manual VST3 installation.
+The [v0.1.0 VST3 ZIP](https://github.com/N-Aymane/chop-station/releases/download/v0.1.0/ChopStation-Windows-x64.zip) remains available for manual VST3 installation.
 
 ## Features
 

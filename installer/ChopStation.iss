@@ -1,5 +1,5 @@
 #define AppName "Chop Station"
-#define AppVersion "0.1.0"
+#define AppVersion "0.1.1"
 #define AppPublisher "Chop Station"
 #define StandaloneDir "build\ChopStation_artefacts\Release\Standalone"
 #define VstDir "build\ChopStation_artefacts\Release\VST3\Chop Station.vst3"
@@ -21,6 +21,7 @@ ArchitecturesInstallIn64BitMode=x64compatible
 SourceDir=..
 OutputDir=build\installer
 OutputBaseFilename=ChopStation-Windows-x64-Setup
+SetupIconFile=assets\chop-station-icon.ico
 Compression=lzma2/normal
 SolidCompression=yes
 MergeDuplicateFiles=yes
