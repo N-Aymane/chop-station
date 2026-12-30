@@ -19,6 +19,10 @@
 | v0.2.0 native UI | Original mix and vocal stem captures inspected; parameter unit conversion and empty-pad display checked |
 | v0.2.1 MP3 decoder | Passed stereo 192 kbps CBR without Xing header, mono 22.05 kHz VBR, and a 14m 41s stereo recording (38,867,328 frames at 44.1 kHz); all imported with assigned slices |
 | v0.2.1 VST3 | Pluginval strictness level 5 passed |
+| v0.3.0 Beat kit | A local 14m 41s stereo recording yielded a 41.5s automatically selected excerpt and 57 non-overlapping candidates across four stem banks (16 drums, 16 bass, 12 vocals, 13 other) |
+| v0.3.0 stem controls | Direct Drums click starts separation on long audio; all four stem buttons switch the waveform and pad source; kit mode switches to the associated bank |
+| v0.3.0 playback and state | MIDI audio rendering passed for each curated stem bank; original audio, embedded excerpt, excerpt offset and kit mode restored successfully |
+| v0.3.0 VST3 | Pluginval strictness level 5 passed |
 
 ## Run the core tests
 

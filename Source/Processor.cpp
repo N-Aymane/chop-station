@@ -60,7 +60,35 @@ void Processor::assignSlices(State& state)
         else { pad.start = pad.end = 0; }
     }
 }
-void Processor::rechop() { update([this](State& s) { assignSlices(s); }); }
+void Processor::rechop()
+{
+    if (snapshot()->mode == ChopMode::beatKit) { generateBeatKit(); return; }
+    update([this](State& s) { assignSlices(s); });
+}
+void Processor::focusSource(int source)
+{
+    update([this, source](State& s) {
+        if (!s.audioFor(source)) return;
+        const int former = s.focus;
+        s.focus = source;
+        if (s.mode == ChopMode::beatKit)
+        {
+            if (source > 0) s.bank = source - 1;
+            return;
+        }
+        if (former == source) return;
+        if (s.mode != ChopMode::manual) { assignSlices(s); return; }
+        const int shift = (former > 0 ? s.stemOffset : 0) - (source > 0 ? s.stemOffset : 0);
+        const int length = s.audioFor(source)->audio.getNumSamples();
+        for (auto& p : s.pads)
+            if (p.source == former && p.end > p.start)
+            {
+                p.start = juce::jlimit(0, length, p.start + shift);
+                p.end = juce::jlimit(p.start, length, p.end + shift);
+                p.source = source;
+            }
+    });
+}
 void Processor::importFile(const juce::File& file)
 {
     const auto generation = ++importGeneration;
@@ -97,7 +125,7 @@ void Processor::importFile(const juce::File& file)
             std::lock_guard<std::mutex> lock(stateMutex);
             if (generation != importGeneration.load()) return;
             auto next = std::make_shared<State>(*current);
-            next->source = source; next->stems = {}; next->focus = 0; next->stemMute = {}; next->stemSolo = {}; next->stemVolume = {1,1,1,1}; ++next->sourceGeneration;
+            next->source = source; next->stems = {}; next->focus = 0; next->stemOffset = 0; next->stemMute = {}; next->stemSolo = {}; next->stemVolume = {1,1,1,1}; ++next->sourceGeneration;
             next->bpm = source->bpm; next->mode = ChopMode::smart; next->count = 16; next->bank = 0;
             assignSlices(*next); publish(std::move(next));
         }
@@ -110,14 +138,16 @@ void Processor::cancelSeparation()
     separating.store(false);
     stemProgress.store(0);
 }
-void Processor::separateStems(const juce::File& model)
+void Processor::separateStems(const juce::File& model, int requestedFocus) { startStemJob(model, false, requestedFocus); }
+void Processor::generateBeatKit(const juce::File& model) { startStemJob(model, true); }
+void Processor::startStemJob(const juce::File& model, bool makeKit, int requestedFocus)
 {
     auto previous = snapshot();
     if (!previous->source || busy.load() || separating.exchange(true)) return;
     const auto generation = ++separationGeneration;
     stemProgress.store(0);
-    { std::lock_guard<std::mutex> lock(statusMutex); status = "Preparing local stem model"; }
-    workers.addJob([this, previous, model, generation] {
+    { std::lock_guard<std::mutex> lock(statusMutex); status = makeKit ? "Finding beat-ready samples" : "Preparing local stem model"; }
+    workers.addJob([this, previous, model, generation, makeKit, requestedFocus] {
         auto report = [this,generation](float progress) {
             if (separationGeneration.load()!=generation) return false;
             stemProgress.store(progress); return true;
@@ -129,16 +159,91 @@ void Processor::separateStems(const juce::File& model)
         };
         try
         {
-            auto stems = separateAudio(*previous->source,model,report);
+            const bool reuse = makeKit && std::all_of(previous->stems.begin(), previous->stems.end(), [](const auto& stem) { return stem != nullptr; });
+            StemSources stems;
+            int offset = reuse ? previous->stemOffset : 0;
+            if (reuse) stems = previous->stems;
+            else
+            {
+                const auto& original = *previous->source;
+                const int length = original.audio.getNumSamples();
+                const bool needsWindow = makeKit || length / original.sampleRate > 300.0 || length > 28800000;
+                if (needsWindow)
+                {
+                    const auto region = findBeatWindow(original, previous->bpm);
+                    if (region.end <= region.start) throw std::runtime_error("No usable audio passage found");
+                    AudioSource excerpt;
+                    excerpt.name = original.name; excerpt.sampleRate = original.sampleRate;
+                    excerpt.audio.setSize(original.audio.getNumChannels(), region.end - region.start);
+                    for (int ch = 0; ch < excerpt.audio.getNumChannels(); ++ch)
+                        excerpt.audio.copyFrom(ch, 0, original.audio, ch, region.start, region.end - region.start);
+                    analyse(excerpt);
+                    excerpt.bpm = previous->bpm;
+                    offset = region.start;
+                    stems = separateAudio(excerpt, model, report);
+                }
+                else stems = separateAudio(original, model, report);
+            }
             if (!stems[0] || separationGeneration.load()!=generation) return;
+            std::array<std::vector<SampleRange>, 4> kit;
+            int kitCount = 0;
+            if (makeKit)
+            {
+                for (int i = 0; i < 4; ++i)
+                {
+                    if (!report(0.99f)) return;
+                    kit[static_cast<size_t>(i)] = findBeatSamples(*stems[static_cast<size_t>(i)], i + 1, previous->bpm, previous->snap);
+                    kitCount += static_cast<int>(kit[static_cast<size_t>(i)].size());
+                }
+            }
             {
                 std::lock_guard<std::mutex> lock(stateMutex);
                 if (separationGeneration.load()!=generation || current->source!=previous->source) return;
                 auto next=std::make_shared<State>(*current);
-                next->stems=std::move(stems); ++next->sourceGeneration;
+                const int oldOffset = next->stemOffset;
+                next->stems=std::move(stems); next->stemOffset = offset; ++next->sourceGeneration;
+                if (makeKit)
+                {
+                    next->mode = ChopMode::beatKit; next->count = 64; next->bank = 0; next->focus = 1;
+                    for (int bank = 0; bank < 4; ++bank)
+                    {
+                        const auto& ranges = kit[static_cast<size_t>(bank)];
+                        for (int i = 0; i < 16; ++i)
+                        {
+                            auto& pad = next->pads[static_cast<size_t>(bank * 16 + i)];
+                            pad.start = pad.end = 0; pad.source = bank + 1;
+                            if (i < static_cast<int>(ranges.size()))
+                            { pad.start = ranges[static_cast<size_t>(i)].start; pad.end = ranges[static_cast<size_t>(i)].end; }
+                        }
+                    }
+                    next->stemMute = {}; next->stemSolo = {};
+                }
+                else
+                {
+                    for (auto& pad : next->pads)
+                        if (pad.source > 0)
+                        {
+                            const int length = next->audioFor(pad.source)->audio.getNumSamples();
+                            pad.start = juce::jlimit(0, length, pad.start + oldOffset - offset);
+                            pad.end = juce::jlimit(pad.start, length, pad.end + oldOffset - offset);
+                        }
+                    if (next->mode != ChopMode::beatKit)
+                    {
+                        next->focus = juce::jlimit(1, 4, requestedFocus);
+                        if (next->mode != ChopMode::manual) assignSlices(*next);
+                        else
+                        {
+                            const int length = next->focusedAudio()->audio.getNumSamples();
+                            for (auto& pad : next->pads)
+                                if (pad.source == 0 && pad.end > pad.start)
+                                { pad.start = juce::jlimit(0, length, pad.start - offset); pad.end = juce::jlimit(pad.start, length, pad.end - offset); pad.source = next->focus; }
+                        }
+                    }
+                }
                 publish(std::move(next));
             }
-            stemProgress.store(1);finish("Four stems ready");
+            stemProgress.store(1);
+            finish(makeKit ? "Beat kit ready - " + juce::String(kitCount) + " samples" : "Four stems ready");
         }
         catch (const std::exception& error) { finish("Stem separation failed: " + juce::String(error.what())); }
     });
@@ -148,7 +253,16 @@ void Processor::moveBoundary(int padIndex, int sample)
 {
     update([=](State& s) mutable {
         const auto* source=s.focusedAudio();
-        if (!source || padIndex <= 0 || padIndex >= 64) return;
+        if (!source || padIndex < 0 || padIndex >= 64) return;
+        if (s.mode == ChopMode::beatKit)
+        {
+            auto& pad = s.pads[static_cast<size_t>(padIndex)];
+            if (pad.source != s.focus || pad.end <= 1) return;
+            if (s.snap) sample = zeroCrossing(*source, sample);
+            pad.start = juce::jlimit(0, pad.end - 1, sample);
+            return;
+        }
+        if (padIndex == 0) return;
         auto& left = s.pads[static_cast<size_t>(padIndex - 1)]; auto& right = s.pads[static_cast<size_t>(padIndex)];
         if (right.end <= left.start + 1 || left.source != s.focus || right.source != s.focus) return;
         if (s.snap) sample = zeroCrossing(*source, sample);
@@ -161,7 +275,7 @@ void Processor::addBoundary(int sample)
 {
     update([=](State& s) mutable {
         const auto* source=s.focusedAudio();
-        if (!source || s.count >= 64) return;
+        if (!source || s.count >= 64 || s.mode == ChopMode::beatKit) return;
         if (s.snap) sample = zeroCrossing(*source, sample);
         for (int i = 0; i < s.count; ++i)
         {
@@ -178,6 +292,11 @@ void Processor::addBoundary(int sample)
 void Processor::removeBoundary(int pad)
 {
     update([=](State& s) {
+        if (s.mode == ChopMode::beatKit)
+        {
+            if (pad >= 0 && pad < 64) s.pads[static_cast<size_t>(pad)].start = s.pads[static_cast<size_t>(pad)].end = 0;
+            return;
+        }
         if (pad <= 0 || pad >= s.count || s.pads[static_cast<size_t>(pad - 1)].source != s.pads[static_cast<size_t>(pad)].source) return;
         s.pads[static_cast<size_t>(pad - 1)].end = s.pads[static_cast<size_t>(pad)].end;
         for (int j = pad; j + 1 < s.count; ++j) { s.pads[static_cast<size_t>(j)] = s.pads[static_cast<size_t>(j + 1)]; s.pads[static_cast<size_t>(j)].note = 36 + j % 16; }
@@ -402,7 +521,7 @@ void Processor::getStateInformation(juce::MemoryBlock& destination)
 {
     const auto s = snapshot();
     juce::MemoryOutputStream out(destination, false);
-    out.writeInt(0x43535431); out.writeInt(2); out.writeInt(s->bank); out.writeInt(s->count); out.writeDouble(s->bpm);
+    out.writeInt(0x43535431); out.writeInt(3); out.writeInt(s->bank); out.writeInt(s->count); out.writeDouble(s->bpm);
     out.writeFloat(s->sensitivity); out.writeBool(s->snap); out.writeBool(s->fullLevel); out.writeBool(s->sync); out.writeInt(static_cast<int>(s->mode));
     for (const auto& p : s->pads)
     {
@@ -421,6 +540,7 @@ void Processor::getStateInformation(juce::MemoryBlock& destination)
     };
     writeAudio(s->source);
     out.writeInt(s->focus);
+    out.writeInt(s->stemOffset);
     for (int i=0;i<4;++i)
     {
         const auto index=static_cast<size_t>(i);
@@ -433,10 +553,10 @@ void Processor::setStateInformation(const void* data, int size)
     if (size < 32) return;
     juce::MemoryInputStream in(data, static_cast<size_t>(size), false);
     if (in.readInt() != 0x43535431) return;
-    const int version=in.readInt(); if(version!=1 && version!=2)return;
+    const int version=in.readInt(); if(version<1 || version>3)return;
     auto s = std::make_shared<State>();
     s->bank = juce::jlimit(0,3,in.readInt()); s->count = juce::jlimit(1,64,in.readInt()); s->bpm = juce::jlimit(30.0,300.0,in.readDouble());
-    s->sensitivity = juce::jlimit(0.0f,1.0f,in.readFloat()); s->snap = in.readBool(); s->fullLevel = in.readBool(); s->sync = in.readBool(); s->mode = static_cast<ChopMode>(juce::jlimit(0,2,in.readInt()));
+    s->sensitivity = juce::jlimit(0.0f,1.0f,in.readFloat()); s->snap = in.readBool(); s->fullLevel = in.readBool(); s->sync = in.readBool(); s->mode = static_cast<ChopMode>(juce::jlimit(0,version>=3?3:2,in.readInt()));
     if (!std::isfinite(s->bpm) || !std::isfinite(s->sensitivity)) return;
     for (auto& p : s->pads)
     {
@@ -468,6 +588,12 @@ void Processor::setStateInformation(const void* data, int size)
     {
         if(in.getNumBytesRemaining()<4)return;
         s->focus=juce::jlimit(0,4,in.readInt());
+        if (version >= 3)
+        {
+            if (in.getNumBytesRemaining() < 4) return;
+            s->stemOffset = in.readInt();
+            if (s->stemOffset < 0 || (s->source && s->stemOffset >= s->source->audio.getNumSamples())) return;
+        }
         for(int stem=0;stem<4;++stem)
         {
             const auto index=static_cast<size_t>(stem);
@@ -476,7 +602,14 @@ void Processor::setStateInformation(const void* data, int size)
             if(!std::isfinite(s->stemVolume[index]))return;
             s->stemMute[index]=in.readBool();s->stemSolo[index]=in.readBool();
             if(!readAudio(s->stems[index]))return;
-            if(s->stems[index] && (!s->source || s->stems[index]->audio.getNumSamples()!=s->source->audio.getNumSamples()))return;
+            if(s->stems[index])
+            {
+                if (!s->source || s->stems[index]->sampleRate != s->source->sampleRate) return;
+                const int stemLength = s->stems[index]->audio.getNumSamples();
+                if (version < 3 && stemLength != s->source->audio.getNumSamples()) return;
+                if (stemLength > s->source->audio.getNumSamples() - s->stemOffset) return;
+                if (index > 0 && s->stems[0] && stemLength != s->stems[0]->audio.getNumSamples()) return;
+            }
         }
     }
     if(in.getNumBytesRemaining()!=0)return;

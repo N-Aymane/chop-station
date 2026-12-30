@@ -1,5 +1,5 @@
 #define AppName "Chop Station"
-#define AppVersion "0.2.1"
+#define AppVersion "0.3.0"
 #define AppPublisher "Chop Station"
 #define StandaloneDir "build\ChopStation_artefacts\Release\Standalone"
 #define VstDir "build\ChopStation_artefacts\Release\VST3\Chop Station.vst3"

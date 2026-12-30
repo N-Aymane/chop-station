@@ -28,6 +28,7 @@ The [v0.1.0 VST3 ZIP](https://github.com/N-Aymane/chop-station/releases/download
 - Four banks of 16 pads, MIDI Learn, velocity and full-level modes, and 32 preallocated stereo voices.
 - Per-pad playback mode, choke group, pitch, granular stretch, filter, drive, envelope, volume, pan and output routing.
 - Offline four-stem separation with a locally packaged full-precision HTDemucs model.
+- Beat kit mode selects a rhythmically active passage and proposes up to 64 usable one-shots and phrases across dedicated drum, bass, vocal and instrumental banks.
 - Embedded audio, separated stems and pad settings in DAW state and portable `.chop` presets.
 - Raw WAV slice export and recorded MIDI performance export.
 
@@ -72,7 +73,8 @@ The optional local AI build uses the ONNX Runtime 1.23.2 x64 distribution at `de
 5. Record MIDI performance, stop recording and drag the MIDI handle into a compatible host.
 6. Save the FL Studio project. The instrument embeds the source audio and pad state in its plugin state so subsequent loads can restore the sample without its original path.
 7. Use **Preset** to save or load a self-contained `.chop` instrument preset.
-8. With the local stem model installed, select **Split stems**. Wait for the background job, then focus Drums, Bass, Vocals or Other. Re-chop the focused audio or assign a stem to an individual pad using its context menu. Stem gain, solo and mute affect playback, and the separated audio is embedded in the session.
+8. Select **Split stems** or click a stem button to start offline AI separation. After the background job, click Drums, Bass, Vocals or Other to focus that isolated audio and make its chops playable. Select **Original mix** to return to the original waveform.
+9. Select **Beat kit** to find a rhythmically active passage and automatically populate Bank A with drum hits, B with bass phrases, C with vocal snippets and D with instrumental phrases. The kit favors active sections, clear attacks, short musical lengths, and avoids overlapping or silent candidates. You can audition each pad, adjust the start marker, edit its parameters or export it. Clicking Beat kit replaces existing pad assignments, but the original source audio stays embedded. For long recordings, the stem engine analyzes a selected passage instead of the entire file.
 
 ## Verification checklist
 
@@ -85,7 +87,7 @@ The optional local AI build uses the ONNX Runtime 1.23.2 x64 distribution at `de
 
 ## Scope and limitations
 
-The implementation provides the core sampler, slice analysis, editor and local four-stem engine when the model is packaged. Automatic tempo/key estimation and granular stretch are initial implementations and require listening and accuracy validation. The current importer rejects audio over 48 million samples per channel to bound embedded state size. Stem separation supports clips up to five minutes at 44.1 kHz, with an additional bound on original sample count for state safety. Controller mappings are templates and can be adjusted using MIDI Learn.
+The implementation provides the core sampler, slice analysis, editor and local four-stem engine when the model is packaged. Automatic tempo/key estimation, sample curation and granular stretch require listening and accuracy validation. The current importer rejects audio over 48 million samples per channel to bound embedded state size. Full-track stem separation supports clips up to five minutes at 44.1 kHz, with an additional bound on original sample count for state safety. Longer imports use an automatically selected rhythmic excerpt for separation. Controller mappings are templates and can be adjusted using MIDI Learn.
 
 The full-precision HTDemucs model runs on CPU. Processing time depends on hardware and clip length. Musical stem quality and FL Studio behavior require listening and DAW testing with representative user samples. macOS installation packages require a separate Apple build environment.
 

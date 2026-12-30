@@ -22,6 +22,7 @@ struct State
     std::array<float,4> stemVolume{1,1,1,1};
     std::array<bool,4> stemSolo{}, stemMute{};
     int focus = 0;
+    int stemOffset = 0;
     uint64_t sourceGeneration = 0;
     std::array<Pad, 64> pads;
     int bank = 0, count = 16;
@@ -61,7 +62,9 @@ public:
     std::shared_ptr<const State> snapshot() const;
     void update(const std::function<void(State&)>& mutate);
     void importFile(const juce::File&);
-    void separateStems(const juce::File& model = defaultStemModel());
+    void separateStems(const juce::File& model = defaultStemModel(), int requestedFocus = 1);
+    void generateBeatKit(const juce::File& model = defaultStemModel());
+    void focusSource(int source);
     void cancelSeparation();
     bool isSeparating() const { return separating.load(); }
     float separationProgress() const { return stemProgress.load(); }
@@ -103,6 +106,7 @@ private:
     void stopVoice(int note, int pad = -1);
     void render(const State&, juce::AudioBuffer<float>&, int start, int count);
     void assignSlices(State&);
+    void startStemJob(const juce::File&, bool makeKit, int requestedFocus = 1);
     void recordNote(int note, int velocity, int offset);
 
     mutable std::mutex stateMutex;

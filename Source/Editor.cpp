@@ -39,6 +39,11 @@ float slicePeak(const AudioSource& source, const Pad& pad)
     const int end = juce::jlimit(first, last, static_cast<int>((pad.end - 1) / samples * source.peaks.size()));
     return *std::max_element(source.peaks.begin() + first, source.peaks.begin() + end + 1);
 }
+juce::String sampleTime(int sample, double rate)
+{
+    const int seconds = static_cast<int>(sample / rate);
+    return juce::String(seconds / 60) + ":" + juce::String(seconds % 60).paddedLeft('0',2);
+}
 }
 Editor::Editor(Processor& p) : AudioProcessorEditor(p), processor(p)
 {
@@ -46,11 +51,13 @@ Editor::Editor(Processor& p) : AudioProcessorEditor(p), processor(p)
     modelAvailable = stemEngineAvailable();
     for(auto* button:{&half,&twice,&zoomOut,&zoomIn}) button->getProperties().set("studioNumeric",true);
     split.setTooltip("Separate into four stems using the local AI model");
+    beatKit.setTooltip("Find a rhythmic passage, separate it with AI, and replace the four banks with beat-ready drum, bass, vocal and instrumental samples");
     exportMidi.setTooltip("Stop recording, then drag the MIDI performance to the DAW");
     exportAudio.setTooltip("Export the selected WAV slice");
-    for (auto* c : {&open,&half,&twice,&sync,&level,&learn,&smart,&grid,&manual,&snap,&rechop,&zoomOut,&zoomIn,&reverse,&gate,&exportAudio,&record,&exportMidi,&preset,&split,&original}) addAndMakeVisible(*c);
+    for (auto* c : {&open,&half,&twice,&sync,&level,&learn,&smart,&grid,&manual,&snap,&rechop,&beatKit,&zoomOut,&zoomIn,&reverse,&gate,&exportAudio,&record,&exportMidi,&preset,&split,&original}) addAndMakeVisible(*c);
     split.onClick=[this]{if(processor.isSeparating())processor.cancelSeparation();else processor.separateStems();};
-    original.onClick=[this]{processor.update([](State& s){s.focus=0;});};
+    original.onClick=[this]{processor.focusSource(0);};
+    beatKit.onClick=[this]{processor.generateBeatKit();};
     for(size_t i=0;i<4;++i)
     {
         auto& f=stemFocus[i];auto& solo=stemSolo[i];auto& mute=stemMute[i];auto& volume=stemLevel[i];
@@ -64,12 +71,13 @@ Editor::Editor(Processor& p) : AudioProcessorEditor(p), processor(p)
         solo.setButtonText("S");mute.setButtonText("M");
         for(auto* button:{&f,&solo,&mute})addAndMakeVisible(*button);
         volume.setRange(0,1.5,0.01);volume.setTextBoxStyle(juce::Slider::NoTextBox,true,0,0);volume.setColour(juce::Slider::trackColourId,colour);addAndMakeVisible(volume);
-        f.onClick=[this,i]{processor.update([i](State& s){if(s.stems[i])s.focus=static_cast<int>(i+1);});};
+        f.setTooltip("Focus and play this stem. If separation has not run, start the offline AI model.");
+        f.onClick=[this,i]{const int id=static_cast<int>(i+1);if(processor.snapshot()->audioFor(id))processor.focusSource(id);else processor.separateStems(defaultStemModel(),id);};
         solo.onClick=[this,i]{processor.update([i](State& s){s.stemSolo[i]=!s.stemSolo[i];});};
         mute.onClick=[this,i]{processor.update([i](State& s){s.stemMute[i]=!s.stemMute[i];});};
         volume.onValueChange=[this,i]{processor.update([this,i](State& s){s.stemVolume[i]=static_cast<float>(stemLevel[i].getValue());});};
     }
-    for (int i=0;i<4;++i) { auto& b = banks[static_cast<size_t>(i)]; b.getProperties().set("studioNumeric",true); b.setButtonText(juce::String::charToString(static_cast<juce::juce_wchar>('A'+i))); addAndMakeVisible(b); b.onClick = [this,i] { processor.update([i](State& s){s.bank=i;}); selectPad(i*16); }; }
+    for (int i=0;i<4;++i) { auto& b = banks[static_cast<size_t>(i)]; b.getProperties().set("studioNumeric",true); b.setButtonText(juce::String::charToString(static_cast<juce::juce_wchar>('A'+i))); addAndMakeVisible(b); b.onClick = [this,i] { processor.update([i](State& s){s.bank=i;if(s.mode==ChopMode::beatKit&&s.stems[static_cast<size_t>(i)])s.focus=i+1;}); selectPad(i*16); }; }
     open.onClick=[this]{browse();}; half.onClick=[this]{processor.update([](State& s){s.bpm=std::max(30.0,s.bpm/2);});}; twice.onClick=[this]{processor.update([](State& s){s.bpm=std::min(300.0,s.bpm*2);});};
     preset.onClick=[safe=juce::Component::SafePointer<Editor>(this)] {
         juce::PopupMenu menu; menu.addItem(1,"Load preset..."); menu.addItem(2,"Save preset...");
@@ -88,7 +96,11 @@ Editor::Editor(Processor& p) : AudioProcessorEditor(p), processor(p)
     };
     sync.onClick=[this]{processor.update([](State& s){s.sync=!s.sync;});}; level.onClick=[this]{processor.update([](State& s){s.fullLevel=!s.fullLevel;});};
     learn.onClick=[this]{processor.learn(processor.learning() >= 0 ? -1 : selected);};
-    smart.onClick=[this]{setMode(ChopMode::smart);}; grid.onClick=[this]{setMode(ChopMode::grid, gridCount.getSelectedId());}; manual.onClick=[this]{processor.update([](State& s){s.mode=ChopMode::manual;});};
+    smart.onClick=[this]{setMode(ChopMode::smart);}; grid.onClick=[this]{setMode(ChopMode::grid, gridCount.getSelectedId());};
+    manual.onClick=[this]{
+        if(processor.snapshot()->mode==ChopMode::beatKit)setMode(ChopMode::smart);
+        processor.update([](State& s){s.mode=ChopMode::manual;});
+    };
     snap.onClick=[this]{processor.update([](State& s){s.snap=!s.snap;});}; rechop.onClick=[this]{processor.rechop();};
     zoomOut.onClick=[this]{zoom=std::max(1.0f,zoom/2);scroll.getProperties().set("visibleFraction",1.0f/zoom);repaint(waveArea);}; zoomIn.onClick=[this]{zoom=std::min(16.0f,zoom*2);scroll.getProperties().set("visibleFraction",1.0f/zoom);repaint(waveArea);};
     reverse.onClick=[this]{processor.update([this](State& s){auto& q=s.pads[static_cast<size_t>(selected)];q.reverse=!q.reverse;});};
@@ -132,7 +144,7 @@ Editor::Editor(Processor& p) : AudioProcessorEditor(p), processor(p)
 }
 Editor::~Editor(){stopTimer();exportMidi.removeMouseListener(this);setLookAndFeel(nullptr);}
 void Editor::toggle(juce::TextButton& b,bool on){b.setToggleState(on,juce::dontSendNotification);}
-void Editor::setMode(ChopMode mode,int count){processor.update([=](State& s){s.mode=mode;s.count=count;});processor.rechop();}
+void Editor::setMode(ChopMode mode,int count){processor.update([=](State& s){if(s.mode==ChopMode::beatKit)s.bank=0;s.mode=mode;s.count=count;});processor.rechop();}
 void Editor::browse(){chooser=std::make_unique<juce::FileChooser>("Choose a sample",juce::File{},"*.wav;*.mp3");chooser->launchAsync(juce::FileBrowserComponent::openMode|juce::FileBrowserComponent::canSelectFiles,[safe=juce::Component::SafePointer<Editor>(this)](const juce::FileChooser& fc){if(safe && fc.getResult().existsAsFile())safe->processor.importFile(fc.getResult());});}
 bool Editor::isInterestedInFileDrag(const juce::StringArray& files){return !files.isEmpty()&&(files[0].endsWithIgnoreCase(".wav")||files[0].endsWithIgnoreCase(".mp3"));}
 void Editor::filesDropped(const juce::StringArray& files,int,int){if(isInterestedInFileDrag(files))processor.importFile(juce::File(files[0]));}
@@ -147,15 +159,18 @@ void Editor::syncInspector()
 void Editor::timerCallback()
 {
     processor.applyMidiLearn();auto s=processor.snapshot();
-    if(s!=lastState){lastState=s;if(selected/16!=s->bank)selected=s->bank*16;bpm.setValue(s->bpm,juce::dontSendNotification);sensitivity.setValue(s->sensitivity,juce::dontSendNotification);gridCount.setSelectedId(s->count,juce::dontSendNotification);syncInspector();}
+    if(s!=lastState){lastState=s;if(selected/16!=s->bank)selected=s->bank*16;bpm.setValue(s->bpm,juce::dontSendNotification);sensitivity.setValue(s->sensitivity,juce::dontSendNotification);gridCount.setSelectedId(s->mode==ChopMode::beatKit?16:s->count,juce::dontSendNotification);syncInspector();}
     if (timerTicks++ % 60 == 0) modelAvailable = stemEngineAvailable();
     split.setEnabled(s->source!=nullptr && !processor.importing() && (modelAvailable || processor.isSeparating()));
     split.setButtonText(processor.isSeparating()?"Cancel "+juce::String(static_cast<int>(processor.separationProgress()*100))+"%":"Split stems");
+    const bool stemsReady = std::all_of(s->stems.begin(),s->stems.end(),[](const auto& stem){return stem!=nullptr;});
+    beatKit.setEnabled(s->source && !processor.importing() && !processor.isSeparating() && (modelAvailable || stemsReady));
+    toggle(beatKit,s->mode==ChopMode::beatKit);
     toggle(original,s->focus==0);
     for(size_t i=0;i<4;++i)
     {
         const bool available=s->stems[i]!=nullptr;
-        stemFocus[i].setEnabled(available);stemSolo[i].setEnabled(available);stemMute[i].setEnabled(available);stemLevel[i].setEnabled(available);
+        stemFocus[i].setEnabled(available || (s->source && modelAvailable && !processor.importing() && !processor.isSeparating()));stemSolo[i].setEnabled(available);stemMute[i].setEnabled(available);stemLevel[i].setEnabled(available);
         toggle(stemFocus[i],s->focus==static_cast<int>(i+1));toggle(stemSolo[i],s->stemSolo[i]);toggle(stemMute[i],s->stemMute[i]);
         if(!stemLevel[i].isMouseButtonDown())stemLevel[i].setValue(s->stemVolume[i],juce::dontSendNotification);
         stemMeters[i] = std::max(processor.stemPeak(static_cast<int>(i)), stemMeters[i] * 0.87f);
@@ -223,7 +238,8 @@ void Editor::layoutControls()
     gridCount.setBounds(chop.removeFromLeft(61)); chop.removeFromLeft(5);
     manual.setBounds(chop.removeFromLeft(76)); chop.removeFromLeft(5);
     snap.setBounds(chop.removeFromLeft(87)); chop.removeFromLeft(5);
-    rechop.setBounds(chop.removeFromLeft(80)); chop.removeFromLeft(47);
+    rechop.setBounds(chop.removeFromLeft(76)); chop.removeFromLeft(5);
+    beatKit.setBounds(chop.removeFromLeft(82)); chop.removeFromLeft(47);
     sensitivity.setBounds(chop.removeFromLeft(std::min(155,chop.getWidth())));
 
     const int padWidth = static_cast<int>((w-2*margin-gap)*0.48);
@@ -303,7 +319,13 @@ void Editor::paint(juce::Graphics& g)
     studio::surface(g,waveArea.toFloat(),studio::well,8.0f,true);
     const int headerEnd=record.getX()-9;
     const int keyWidth=65;
-    text(g,s->source?s->source->name+" / "+(s->focus>0?juce::String(stemNames[s->focus-1]):"Original mix"):processor.statusText(),
+    juce::String waveTitle = s->source ? s->source->name + " / " + (s->focus>0?juce::String(stemNames[s->focus-1]):"Original mix") : processor.statusText();
+    if (s->source && s->focus>0 && s->focusedAudio() && s->focusedAudio()->audio.getNumSamples()!=s->source->audio.getNumSamples())
+        waveTitle = juce::String(stemNames[s->focus-1]) + " / AI excerpt " + sampleTime(s->stemOffset,s->source->sampleRate) + "–" + sampleTime(s->stemOffset+s->focusedAudio()->audio.getNumSamples(),s->source->sampleRate) + " / " + s->source->name;
+    if (processor.importing()) waveTitle = processor.statusText();
+    else if (processor.isSeparating()) waveTitle = processor.statusText() + " / " + juce::String(static_cast<int>(processor.separationProgress()*100)) + "%";
+    else if (processor.statusText().startsWith("Stem separation failed")) waveTitle = processor.statusText();
+    text(g,waveTitle,
          {waveHeader.getX()+10,waveHeader.getY(),std::max(8,headerEnd-keyWidth-waveHeader.getX()-16),waveHeader.getHeight()},13.5f,studio::secondary);
     text(g,s->focusedAudio()?s->focusedAudio()->key:"--",{headerEnd-keyWidth,waveHeader.getY(),keyWidth,waveHeader.getHeight()},13,studio::amber,juce::Justification::centredRight,false,true);
     g.setColour(studio::edge.withAlpha(0.8f));g.drawHorizontalLine(waveHeader.getBottom(),static_cast<float>(waveArea.getX()+5),static_cast<float>(waveArea.getRight()-5));
@@ -311,7 +333,7 @@ void Editor::paint(juce::Graphics& g)
     text(g,"SENS",{sensitivity.getX()-40,sensitivity.getY(),36,30},11.5f,studio::secondary,juce::Justification::centred);
 
     studio::surface(g,padArea.toFloat(),studio::well,8.0f);
-    text(g,"PAD BANK",{padArea.getX()+12,padArea.getY()+6,180,25},16,studio::ink,juce::Justification::centredLeft,true);
+    text(g,s->mode==ChopMode::beatKit?"BEAT KIT / "+juce::String(stemNames[s->bank]):"PAD BANK",{padArea.getX()+12,padArea.getY()+6,padArea.getWidth()-24,25},16,studio::ink,juce::Justification::centredLeft,true);
     studio::surface(g,bankArea.toFloat(),studio::chassis,6.0f,true);
     paintPads(g,*s);
 
@@ -330,10 +352,6 @@ void Editor::paint(juce::Graphics& g)
         paintMeter(g,meter,meterRight,studio::amber,20);
     }
     g.setColour(studio::edge);g.drawHorizontalLine(inspectorHeader.getBottom()+4,static_cast<float>(inspectorArea.getX()+12),static_cast<float>(inspectorArea.getRight()-12));
-    if(processor.importing()||processor.isSeparating())
-        text(g,processor.isSeparating()?"Separating stems locally...":"Analyzing audio...",waveCanvas.withHeight(23).reduced(9,1),12,studio::amber);
-    else if(processor.statusText().startsWith("Stem separation failed"))
-        text(g,processor.statusText(),waveCanvas.withHeight(23).reduced(9,1),12,studio::amber);
 }
 void Editor::paintWaveform(juce::Graphics& g,const State& s)
 {
@@ -419,7 +437,7 @@ void Editor::paintWaveform(juce::Graphics& g,const State& s)
         flag.lineTo(static_cast<float>(flagX),y+17.0f);
         flag.closeSubPath();
         g.setColour(markerColour);g.fillPath(flag);
-        text(g,juce::String(i+1),{flagX,static_cast<int>(y),21,13},11,studio::chassis,juce::Justification::centred,true,true);
+        text(g,juce::String(s.mode==ChopMode::beatKit?i%16+1:i+1),{flagX,static_cast<int>(y),21,13},11,studio::chassis,juce::Justification::centred,true,true);
     }
     const int play=processor.playhead();
     if(play>=0&&processor.playheadSource()==s.focus)
@@ -519,7 +537,7 @@ void Editor::mouseDown(const juce::MouseEvent& e)
             menu.showMenuAsync({},[safe=juce::Component::SafePointer<Editor>(this),pad](int result){
                 if(!safe)return;
                 if(result==1)safe->processor.learn(pad);
-                else if(result>=10&&result<=14)safe->processor.update([pad,result](State& state){const int source=result-10;if(state.audioFor(source))state.pads[static_cast<size_t>(pad)].source=source;});
+                else if(result>=10&&result<=14)safe->processor.update([pad,result](State& state){const int source=result-10;if(const auto* audio=state.audioFor(source)){auto& p=state.pads[static_cast<size_t>(pad)];const int shift=(p.source>0?state.stemOffset:0)-(source>0?state.stemOffset:0);p.start=juce::jlimit(0,audio->audio.getNumSamples(),p.start+shift);p.end=juce::jlimit(p.start,audio->audio.getNumSamples(),p.end+shift);p.source=source;}});
             });
             return;
         }
@@ -529,7 +547,7 @@ void Editor::mouseDown(const juce::MouseEvent& e)
     if (!s->focusedAudio()) { browse(); return; }
     const auto inner = waveformPlot();
     const double visible = 1.0 / zoom, offset = scroll.getValue() * (1 - visible);
-    for (int i = 1; i < 64; ++i)
+    for (int i = s->mode==ChopMode::beatKit?0:1; i < 64; ++i)
     {
         const auto& p = s->pads[static_cast<size_t>(i)];
         if (p.end <= p.start || p.source!=s->focus) continue;
@@ -540,8 +558,8 @@ void Editor::mouseDown(const juce::MouseEvent& e)
     {
         const int sample = static_cast<int>((offset + visible * (e.x - inner.getX()) / inner.getWidth()) * s->focusedAudio()->audio.getNumSamples());
         juce::PopupMenu menu;
-        menu.addItem(1,"Add slice marker",marker < 0 && s->count < 64);
-        menu.addItem(2,"Delete slice marker",marker > 0);
+        menu.addItem(1,"Add slice marker",marker < 0 && s->count < 64 && s->mode!=ChopMode::beatKit);
+        menu.addItem(2,s->mode==ChopMode::beatKit?"Clear sample":"Delete slice marker",s->mode==ChopMode::beatKit?marker>=0:marker>0);
         const int target = marker; marker = -1;
         menu.showMenuAsync({}, [safe = juce::Component::SafePointer<Editor>(this), sample, target](int result) {
             if (!safe) return;

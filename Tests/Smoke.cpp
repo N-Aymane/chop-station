@@ -1,6 +1,7 @@
 #include "Processor.h"
 #include <cmath>
 #include <iostream>
+#include <numeric>
 
 namespace
 {
@@ -92,6 +93,27 @@ int main(int argc, char** argv)
     restored.setStateInformation(saved.getData(), static_cast<int>(saved.getSize()));
     const auto reopened = restored.snapshot();
     ok &= check(reopened->source != nullptr && reopened->source->audio.getNumSamples() == fixtureLength && reopened->pads[0].end == edited->pads[0].end, "Embedded source and markers restore after original is removed");
+    const auto drumSamples = chop::findBeatSamples(*reopened->source,1,120.0,true);
+    ok &= check(!drumSamples.empty() && std::all_of(drumSamples.begin(),drumSamples.end(),[&](const auto& r){return r.start>=0&&r.end<=fixtureLength&&r.end>r.start;}),"Beat kit finds valid transient samples");
+    chop::AudioSource silent;
+    silent.audio.setSize(1,44100);silent.audio.clear();
+    ok &= check(chop::findBeatSamples(silent,3,120.0,true).empty(),"Beat kit leaves silent stems empty");
+    chop::Processor excerptState;
+    excerptState.setStateInformation(saved.getData(),static_cast<int>(saved.getSize()));
+    excerptState.update([](chop::State& s){
+        const auto& original=*s.source;
+        auto stem=std::make_shared<chop::AudioSource>();
+        stem->name="Drums";stem->sampleRate=original.sampleRate;
+        s.stemOffset=200;
+        stem->audio.setSize(2,1000);
+        for(int ch=0;ch<2;++ch)stem->audio.copyFrom(ch,0,original.audio,ch,s.stemOffset,1000);
+        chop::analyse(*stem);s.stems[0]=stem;s.mode=chop::ChopMode::beatKit;s.focus=1;
+        s.pads[0].source=1;s.pads[0].start=0;s.pads[0].end=1000;
+    });
+    juce::MemoryBlock excerptBytes;excerptState.getStateInformation(excerptBytes);
+    chop::Processor reopenedExcerpt;reopenedExcerpt.setStateInformation(excerptBytes.getData(),static_cast<int>(excerptBytes.getSize()));
+    const auto excerpt=reopenedExcerpt.snapshot();
+    ok &= check(excerpt->source&&excerpt->stems[0]&&excerpt->stemOffset==200&&excerpt->stems[0]->audio.getNumSamples()==1000&&excerpt->mode==chop::ChopMode::beatKit&&excerpt->pads[0].source==1,"Embedded excerpt and beat kit restore with original audio");
     if(aiTest)
     {
         const double started=juce::Time::getMillisecondCounterHiRes();
@@ -150,6 +172,45 @@ int main(int argc, char** argv)
             std::cout << "MP3 decoded frames: " << source.audio.getNumSamples() << ", sample rate: " << source.sampleRate << '\n';
             ok &= check(source.audio.getMagnitude(0,source.audio.getNumSamples())>0.01f,"MP3 decoded non-silent audio");
             ok &= check(imported->pads[0].end > imported->pads[0].start, "MP3 slices assigned");
+        }
+    }
+    if(argc==4 && juce::String(argv[1])=="--kit")
+    {
+        chop::Processor kitProcessor;
+        kitProcessor.importFile(juce::File(juce::String::fromUTF8(argv[3])));
+        for(int i=0;i<6000&&kitProcessor.importing();++i)juce::Thread::sleep(10);
+        const auto imported=kitProcessor.snapshot();
+        if(!imported->source) return 1;
+        kitProcessor.generateBeatKit(juce::File(juce::String::fromUTF8(argv[2])));
+        for(int i=0;i<6000&&kitProcessor.isSeparating();++i)juce::Thread::sleep(100);
+        auto kit=kitProcessor.snapshot();
+        std::cout<<kitProcessor.statusText()<<'\n';
+        ok &= check(kit->mode==chop::ChopMode::beatKit&&kit->stems[0]&&kit->stemOffset>=0,"AI beat kit created from a source passage");
+        if(kit->stems[0])
+        {
+            std::array<int,4> counts{};
+            bool valid=true;
+            for(int bank=0;bank<4;++bank)
+                for(int i=0;i<16;++i)
+                {
+                    const auto& p=kit->pads[static_cast<size_t>(bank*16+i)];
+                    valid=valid&&p.source==bank+1&&p.start>=0&&p.end<=kit->stems[static_cast<size_t>(bank)]->audio.getNumSamples();
+                    if(p.end>p.start)++counts[static_cast<size_t>(bank)];
+                }
+            std::cout<<"Beat kit pads:"; for(int n:counts)std::cout<<' '<<n; std::cout<<"; excerpt offset "<<kit->stemOffset<<" frames; excerpt length "<<kit->stems[0]->audio.getNumSamples()<<" frames\n";
+            ok &= check(valid&&std::accumulate(counts.begin(),counts.end(),0)>0,"Curated banks contain valid isolated samples");
+            for(int bank=0;bank<4;++bank)
+            {
+                kitProcessor.focusSource(bank+1);
+                ok &= check(kitProcessor.snapshot()->bank==bank&&kitProcessor.snapshot()->focus==bank+1,"Stem button selects its bank and isolated audio");
+                if(counts[static_cast<size_t>(bank)]==0)continue;
+                kitProcessor.prepareToPlay(44100,512);
+                juce::AudioBuffer<float> rendered(2,512);juce::MidiBuffer note;
+                note.addEvent(juce::MidiMessage::noteOn(1,36,static_cast<juce::uint8>(127)),0);
+                float peak=0;
+                for(int block=0;block<24;++block){kitProcessor.processBlock(rendered,note);note.clear();peak=std::max(peak,rendered.getMagnitude(0,512));}
+                ok &= check(peak>0.00001f,"Beat kit pad produces audible isolated audio");
+            }
         }
     }
     if (argc == 2)
