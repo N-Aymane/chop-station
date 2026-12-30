@@ -17,6 +17,8 @@
 | Installed VST3 | Pluginval strictness level 5 passed from the system VST3 directory |
 | v0.2.0 editor layout | Passed bounds and overlap checks at 1000 × 700, 1200 × 760 and 1800 × 1100 |
 | v0.2.0 native UI | Original mix and vocal stem captures inspected; parameter unit conversion and empty-pad display checked |
+| v0.2.1 MP3 decoder | Passed stereo 192 kbps CBR without Xing header, mono 22.05 kHz VBR, and a 14m 41s stereo recording (38,867,328 frames at 44.1 kHz); all imported with assigned slices |
+| v0.2.1 VST3 | Pluginval strictness level 5 passed |
 
 ## Run the core tests
 

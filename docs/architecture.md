@@ -8,6 +8,7 @@ Chop Station is a native C++17 JUCE instrument. CMake builds the shared instrume
 | --- | --- |
 | `Source/Processor.*` | Voice allocation, MIDI routing, audio import, pad state, stem jobs, export and host state serialization |
 | `Source/SliceAnalysis.*` | Waveform peaks, transient detection, estimated tempo and key, slicing and zero-crossing adjustment |
+| `Source/Mp3Import.*` | Streaming native MP3 decoding with minimp3 and bounded sample storage |
 | `Source/StemSeparation.*` | Local ONNX Runtime session, resampling, overlapped HTDemucs inference and the four resulting audio buffers |
 | `Source/Editor.*` | File import, waveform editing, stem mixer, pad matrix, controls, preset and export interactions |
 | `Source/StudioTheme.*` | Native JUCE control styling, embedded typography, hardware-inspired controls and readouts |

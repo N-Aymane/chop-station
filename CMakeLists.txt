@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(ChopStation VERSION 0.2.0 LANGUAGES C CXX)
+project(ChopStation VERSION 0.2.1 LANGUAGES C CXX)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
@@ -36,14 +36,15 @@ juce_add_binary_data(ChopStationFonts HEADER_NAME StudioFonts.h NAMESPACE Studio
     assets/fonts/inter_regular.ttf
     assets/fonts/inter_semibold.ttf
     assets/fonts/jetbrains_mono.ttf)
-target_sources(ChopStation PRIVATE Source/Processor.cpp Source/Editor.cpp Source/StudioTheme.cpp Source/SliceAnalysis.cpp Source/StemSeparation.cpp)
+target_sources(ChopStation PRIVATE Source/Processor.cpp Source/Editor.cpp Source/StudioTheme.cpp Source/SliceAnalysis.cpp Source/StemSeparation.cpp Source/Mp3Import.cpp)
 target_compile_definitions(ChopStation PUBLIC JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0 JUCE_USE_MP3AUDIOFORMAT=1 JUCE_VST3_CAN_REPLACE_VST2=0)
 target_link_libraries(ChopStation PRIVATE juce::juce_audio_utils juce::juce_dsp ChopStationFonts PUBLIC juce::juce_recommended_config_flags juce::juce_recommended_warning_flags)
 
 foreach(format ${plugin_formats})
     add_custom_command(TARGET ChopStation_${format} POST_BUILD
         COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_CURRENT_SOURCE_DIR}/assets/fonts/Inter-LICENSE.txt" "$<TARGET_FILE_DIR:ChopStation_${format}>/Inter-LICENSE.txt"
-        COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_CURRENT_SOURCE_DIR}/assets/fonts/JetBrainsMono-OFL.txt" "$<TARGET_FILE_DIR:ChopStation_${format}>/JetBrainsMono-OFL.txt")
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_CURRENT_SOURCE_DIR}/assets/fonts/JetBrainsMono-OFL.txt" "$<TARGET_FILE_DIR:ChopStation_${format}>/JetBrainsMono-OFL.txt"
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_CURRENT_SOURCE_DIR}/third_party/minimp3/LICENSE" "$<TARGET_FILE_DIR:ChopStation_${format}>/MINIMP3-LICENSE.txt")
 endforeach()
 
 set(CHOP_ONNX_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/dependencies/onnxruntime-win-x64-1.23.2" CACHE PATH "Native ONNX Runtime distribution")

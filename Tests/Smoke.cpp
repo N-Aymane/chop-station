@@ -140,10 +140,17 @@ int main(int argc, char** argv)
     {
         chop::Processor mp3Processor;
         mp3Processor.importFile(juce::File(juce::String::fromUTF8(argv[2])));
-        for(int i=0;i<500&&mp3Processor.importing();++i)juce::Thread::sleep(10);
+        for(int i=0;i<6000&&mp3Processor.importing();++i)juce::Thread::sleep(10);
         const auto imported=mp3Processor.snapshot();
+        std::cout << "MP3 status: " << mp3Processor.statusText() << '\n';
         ok &= check(imported->source!=nullptr&&imported->source->audio.getNumSamples()>1000,"MP3 import and sampling data");
-        if(imported->source)ok &= check(imported->source->audio.getMagnitude(0,imported->source->audio.getNumSamples())>0.01f,"MP3 decoded non-silent audio");
+        if(imported->source)
+        {
+            const auto& source = *imported->source;
+            std::cout << "MP3 decoded frames: " << source.audio.getNumSamples() << ", sample rate: " << source.sampleRate << '\n';
+            ok &= check(source.audio.getMagnitude(0,source.audio.getNumSamples())>0.01f,"MP3 decoded non-silent audio");
+            ok &= check(imported->pads[0].end > imported->pads[0].start, "MP3 slices assigned");
+        }
     }
     if (argc == 2)
     {

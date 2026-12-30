@@ -123,3 +123,5 @@ The [52-second demonstration video](https://github.com/N-Aymane/chop-station/rel
 The Chop Station source is publicly available for inspection. A project-level license has not been selected. JUCE is available under its [AGPLv3 and commercial licensing options](https://juce.com/get-juce/). ONNX Runtime and HTDemucs retain their respective upstream licenses; the model attribution and Demucs license are included in this repository.
 
 The editor embeds Inter and JetBrains Mono under the SIL Open Font License. Their notices are included in [assets/fonts](assets/fonts) and the Windows installation.
+
+MP3 import uses the embedded [minimp3 decoder](third_party/minimp3), licensed under CC0 1.0 Universal.

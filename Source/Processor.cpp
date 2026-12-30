@@ -1,5 +1,6 @@
 #include "Processor.h"
 #include "Editor.h"
+#include "Mp3Import.h"
 #include <algorithm>
 #include <cmath>
 
@@ -67,20 +68,30 @@ void Processor::importFile(const juce::File& file)
     busy.store(true);
     { std::lock_guard<std::mutex> lock(statusMutex); status = "Analysing " + file.getFileName(); }
     workers.addJob([this, file, generation] {
-        juce::AudioFormatManager formats;
-        formats.registerBasicFormats();
-        std::unique_ptr<juce::AudioFormatReader> reader(formats.createReaderFor(file));
         auto setStatus = [this, generation](juce::String message) {
             std::lock_guard<std::mutex> lock(statusMutex);
             if (generation != importGeneration.load()) return;
             status = std::move(message); busy.store(false);
         };
-        if (!reader || reader->lengthInSamples <= 1 || reader->lengthInSamples > 48000000 || reader->sampleRate <= 0)
-        { setStatus("Unsupported or oversized audio file"); return; }
         auto source = std::make_shared<AudioSource>();
-        source->name = file.getFileName(); source->sampleRate = reader->sampleRate;
-        source->audio.setSize(static_cast<int>(std::min(2u, reader->numChannels)), static_cast<int>(reader->lengthInSamples));
-        if (!reader->read(&source->audio, 0, source->audio.getNumSamples(), 0, true, true)) { setStatus("Audio decoding failed"); return; }
+        source->name = file.getFileName();
+        constexpr int maxFrames = 48000000;
+        if (file.hasFileExtension("mp3"))
+        {
+            const auto error = decodeMp3(file, *source, maxFrames);
+            if (error.isNotEmpty()) { setStatus(error); return; }
+        }
+        else
+        {
+            juce::AudioFormatManager formats;
+            formats.registerBasicFormats();
+            std::unique_ptr<juce::AudioFormatReader> reader(formats.createReaderFor(file));
+            if (!reader || reader->lengthInSamples <= 1 || reader->lengthInSamples > maxFrames || reader->sampleRate <= 0)
+            { setStatus("Unsupported or oversized audio file"); return; }
+            source->sampleRate = reader->sampleRate;
+            source->audio.setSize(static_cast<int>(std::min(2u, reader->numChannels)), static_cast<int>(reader->lengthInSamples));
+            if (!reader->read(&source->audio, 0, source->audio.getNumSamples(), 0, true, true)) { setStatus("Audio decoding failed"); return; }
+        }
         analyse(*source);
         {
             std::lock_guard<std::mutex> lock(stateMutex);
