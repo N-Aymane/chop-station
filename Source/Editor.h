@@ -1,5 +1,6 @@
 #pragma once
 #include "Processor.h"
+#include "StudioTheme.h"
 
 namespace chop
 {
@@ -15,6 +16,8 @@ public:
     void mouseDown(const juce::MouseEvent&) override;
     void mouseDrag(const juce::MouseEvent&) override;
     void mouseUp(const juce::MouseEvent&) override;
+    void mouseMove(const juce::MouseEvent&) override;
+    void mouseExit(const juce::MouseEvent&) override;
 private:
     void timerCallback() override;
     void browse();
@@ -23,12 +26,13 @@ private:
     void setMode(ChopMode, int count = 16);
     void paintWaveform(juce::Graphics&, const State&);
     void paintPads(juce::Graphics&, const State&);
-    void paintPanel(juce::Graphics&, juce::Rectangle<int>, juce::String);
+    void paintMeter(juce::Graphics&, juce::Rectangle<int>, float, juce::Colour, int segments) const;
+    juce::Rectangle<int> waveformPlot() const;
     int hitPad(juce::Point<int>) const;
     void selectPad(int);
     void toggle(juce::TextButton&, bool);
     Processor& processor;
-    juce::LookAndFeel_V4 theme;
+    studio::LookAndFeel theme;
     juce::TextButton open {"Import audio"}, half {"1/2"}, twice {"x2"}, sync {"DAW sync"}, level {"Full level"}, learn {"MIDI learn"};
     juce::TextButton preset {"Preset"};
     juce::TextButton split {"Split stems"}, original {"Original mix"};
@@ -42,10 +46,15 @@ private:
     struct Knob { juce::Slider slider; juce::Label label; };
     std::array<Knob, 10> knobs;
     std::unique_ptr<juce::FileChooser> chooser;
-    juce::Rectangle<int> waveArea, padArea, inspectorArea, toolbarArea;
+    juce::Rectangle<int> transportArea, stemArea, waveArea, waveHeader, waveCanvas, padArea, bankArea, inspectorArea, inspectorHeader, inspectorMeter, toolbarArea;
+    std::array<juce::Rectangle<int>, 4> stemMeterAreas;
     std::array<juce::Rectangle<int>, 16> rectangles;
     std::shared_ptr<const State> lastState;
-    int selected = 0, pressed = -1, marker = -1;
+    int selected = 0, pressed = -1, hovered = -1, marker = -1;
+    int timerTicks = 0;
+    bool modelAvailable = false;
+    float meterLeft = 0, meterRight = 0;
+    std::array<float,4> stemMeters{};
     bool exporting = false;
     float zoom = 1.0f;
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(Editor)

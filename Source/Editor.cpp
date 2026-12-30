@@ -1,4 +1,5 @@
 #include "Editor.h"
+#include <algorithm>
 #include <cmath>
 #include <limits>
 
@@ -6,46 +7,69 @@ namespace chop
 {
 namespace
 {
-const auto background = juce::Colour(0xff121214), panel = juce::Colour(0xff1b1b1f), border = juce::Colour(0xff33333b), ink = juce::Colour(0xffe8e7e4), muted = juce::Colour(0xff97979e), accent = juce::Colour(0xffe99a4e);
-const std::array<juce::Colour,5> stemColours {accent,juce::Colour(0xffe67e22),juce::Colour(0xff3b82f6),juce::Colour(0xff10b981),juce::Colour(0xffef4444)};
+using namespace studio;
 constexpr const char* stemNames[] = {"Drums","Bass","Vocals","Other"};
-void text(juce::Graphics& g, juce::String str, juce::Rectangle<int> r, float size, juce::Colour colour, int flags = juce::Justification::centredLeft)
+void text(juce::Graphics& g, juce::String str, juce::Rectangle<int> r, float size, juce::Colour colour,
+          int flags = juce::Justification::centredLeft, bool strong = false, bool numeric = false)
 {
-    g.setColour(colour); g.setFont(juce::Font(juce::FontOptions(size))); g.drawFittedText(str, r, flags, 1);
+    g.setColour(colour);
+    g.setFont(numeric ? studio::mono(size) : studio::font(size, strong));
+    g.drawFittedText(str, r, flags, 1);
+}
+
+float sourcePeak(const AudioSource& source)
+{
+    return source.peaks.empty() ? 0.0f : *std::max_element(source.peaks.begin(), source.peaks.end());
+}
+
+float peakAt(const AudioSource& source, double fraction)
+{
+    if (source.peaks.empty()) return 0.0f;
+    const auto index = juce::jlimit(0, static_cast<int>(source.peaks.size()) - 1,
+                                  static_cast<int>(fraction * static_cast<double>(source.peaks.size())));
+    return source.peaks[static_cast<size_t>(index)];
+}
+
+float slicePeak(const AudioSource& source, const Pad& pad)
+{
+    if (source.peaks.empty() || source.audio.getNumSamples() <= 0 || pad.end <= pad.start) return 0.0f;
+    const auto last = static_cast<int>(source.peaks.size()) - 1;
+    const auto samples = static_cast<double>(source.audio.getNumSamples());
+    const int first = juce::jlimit(0, last, static_cast<int>(pad.start / samples * source.peaks.size()));
+    const int end = juce::jlimit(first, last, static_cast<int>((pad.end - 1) / samples * source.peaks.size()));
+    return *std::max_element(source.peaks.begin() + first, source.peaks.begin() + end + 1);
 }
 }
 Editor::Editor(Processor& p) : AudioProcessorEditor(p), processor(p)
 {
-    theme.setColour(juce::TextButton::buttonColourId, panel.brighter(0.07f));
-    theme.setColour(juce::TextButton::buttonOnColourId, accent.withAlpha(0.85f));
-    theme.setColour(juce::TextButton::textColourOffId, ink);
-    theme.setColour(juce::TextButton::textColourOnId, background);
-    theme.setColour(juce::Slider::rotarySliderFillColourId, accent);
-    theme.setColour(juce::Slider::rotarySliderOutlineColourId, border);
-    theme.setColour(juce::Slider::thumbColourId, accent);
-    theme.setColour(juce::Slider::trackColourId, accent);
-    theme.setColour(juce::Slider::textBoxTextColourId, ink);
-    theme.setColour(juce::Slider::textBoxOutlineColourId, border);
-    theme.setColour(juce::ComboBox::backgroundColourId, panel.brighter(0.05f));
-    theme.setColour(juce::ComboBox::outlineColourId, border);
-    theme.setColour(juce::ComboBox::textColourId, ink);
     setLookAndFeel(&theme);
+    modelAvailable = stemEngineAvailable();
+    for(auto* button:{&half,&twice,&zoomOut,&zoomIn}) button->getProperties().set("studioNumeric",true);
+    split.setTooltip("Separate into four stems using the local AI model");
+    exportMidi.setTooltip("Stop recording, then drag the MIDI performance to the DAW");
+    exportAudio.setTooltip("Export the selected WAV slice");
     for (auto* c : {&open,&half,&twice,&sync,&level,&learn,&smart,&grid,&manual,&snap,&rechop,&zoomOut,&zoomIn,&reverse,&gate,&exportAudio,&record,&exportMidi,&preset,&split,&original}) addAndMakeVisible(*c);
     split.onClick=[this]{if(processor.isSeparating())processor.cancelSeparation();else processor.separateStems();};
     original.onClick=[this]{processor.update([](State& s){s.focus=0;});};
     for(size_t i=0;i<4;++i)
     {
         auto& f=stemFocus[i];auto& solo=stemSolo[i];auto& mute=stemMute[i];auto& volume=stemLevel[i];
-        f.setButtonText(stemNames[i]);f.setColour(juce::TextButton::buttonOnColourId,stemColours[i+1]);f.setColour(juce::TextButton::textColourOffId,stemColours[i+1]);
+        const auto colour = studio::stemColours[i+1];
+        f.setButtonText(stemNames[i]);
+        f.setColour(juce::TextButton::buttonColourId, studio::raised.interpolatedWith(colour, 0.18f));
+        f.setColour(juce::TextButton::buttonOnColourId, colour);
+        f.setColour(juce::TextButton::textColourOffId, colour.brighter(0.2f));
+        solo.setColour(juce::TextButton::buttonOnColourId, colour);
+        mute.setColour(juce::TextButton::buttonOnColourId, colour);
         solo.setButtonText("S");mute.setButtonText("M");
         for(auto* button:{&f,&solo,&mute})addAndMakeVisible(*button);
-        volume.setRange(0,1.5,0.01);volume.setTextBoxStyle(juce::Slider::NoTextBox,true,0,0);volume.setColour(juce::Slider::trackColourId,stemColours[i+1]);addAndMakeVisible(volume);
+        volume.setRange(0,1.5,0.01);volume.setTextBoxStyle(juce::Slider::NoTextBox,true,0,0);volume.setColour(juce::Slider::trackColourId,colour);addAndMakeVisible(volume);
         f.onClick=[this,i]{processor.update([i](State& s){if(s.stems[i])s.focus=static_cast<int>(i+1);});};
         solo.onClick=[this,i]{processor.update([i](State& s){s.stemSolo[i]=!s.stemSolo[i];});};
         mute.onClick=[this,i]{processor.update([i](State& s){s.stemMute[i]=!s.stemMute[i];});};
         volume.onValueChange=[this,i]{processor.update([this,i](State& s){s.stemVolume[i]=static_cast<float>(stemLevel[i].getValue());});};
     }
-    for (int i=0;i<4;++i) { auto& b = banks[static_cast<size_t>(i)]; b.setButtonText(juce::String::charToString(static_cast<juce::juce_wchar>('A'+i))); addAndMakeVisible(b); b.onClick = [this,i] { processor.update([i](State& s){s.bank=i;}); selectPad(i*16); }; }
+    for (int i=0;i<4;++i) { auto& b = banks[static_cast<size_t>(i)]; b.getProperties().set("studioNumeric",true); b.setButtonText(juce::String::charToString(static_cast<juce::juce_wchar>('A'+i))); addAndMakeVisible(b); b.onClick = [this,i] { processor.update([i](State& s){s.bank=i;}); selectPad(i*16); }; }
     open.onClick=[this]{browse();}; half.onClick=[this]{processor.update([](State& s){s.bpm=std::max(30.0,s.bpm/2);});}; twice.onClick=[this]{processor.update([](State& s){s.bpm=std::min(300.0,s.bpm*2);});};
     preset.onClick=[safe=juce::Component::SafePointer<Editor>(this)] {
         juce::PopupMenu menu; menu.addItem(1,"Load preset..."); menu.addItem(2,"Save preset...");
@@ -66,12 +90,13 @@ Editor::Editor(Processor& p) : AudioProcessorEditor(p), processor(p)
     learn.onClick=[this]{processor.learn(processor.learning() >= 0 ? -1 : selected);};
     smart.onClick=[this]{setMode(ChopMode::smart);}; grid.onClick=[this]{setMode(ChopMode::grid, gridCount.getSelectedId());}; manual.onClick=[this]{processor.update([](State& s){s.mode=ChopMode::manual;});};
     snap.onClick=[this]{processor.update([](State& s){s.snap=!s.snap;});}; rechop.onClick=[this]{processor.rechop();};
-    zoomOut.onClick=[this]{zoom=std::max(1.0f,zoom/2);repaint();}; zoomIn.onClick=[this]{zoom=std::min(16.0f,zoom*2);repaint();};
+    zoomOut.onClick=[this]{zoom=std::max(1.0f,zoom/2);scroll.getProperties().set("visibleFraction",1.0f/zoom);repaint(waveArea);}; zoomIn.onClick=[this]{zoom=std::min(16.0f,zoom*2);scroll.getProperties().set("visibleFraction",1.0f/zoom);repaint(waveArea);};
     reverse.onClick=[this]{processor.update([this](State& s){auto& q=s.pads[static_cast<size_t>(selected)];q.reverse=!q.reverse;});};
     gate.onClick=[this]{processor.update([this](State& s){auto& q=s.pads[static_cast<size_t>(selected)];q.gate=!q.gate;});};
     exportAudio.onClick=[this]{auto f=processor.exportPad(selected); if(f.existsAsFile()) juce::DragAndDropContainer::performExternalDragDropOfFiles({f.getFullPathName()},false,this);};
     record.onClick=[this]{processor.setRecording(!processor.isRecording());};
     exportMidi.addMouseListener(this,false);
+    gridCount.getProperties().set("studioNumeric",true);
     for (int n : {4,8,16,32}) gridCount.addItem(juce::String(n),n);
     gridCount.setSelectedId(16); gridCount.onChange=[this]{if(processor.snapshot()->mode==ChopMode::grid)setMode(ChopMode::grid,gridCount.getSelectedId());};
     filter.addItemList({"Filter off","Low pass","High pass"},1); filter.onChange=[this]{processor.update([this](State& s){s.pads[static_cast<size_t>(selected)].filter=filter.getSelectedId()-1;});};
@@ -79,21 +104,31 @@ Editor::Editor(Processor& p) : AudioProcessorEditor(p), processor(p)
     routing.addItemList({"Master","Out 3-4","Out 5-6","Out 7-8","Out 9-10","Out 11-12","Out 13-14","Out 15-16"},1);routing.onChange=[this]{processor.update([this](State& s){s.pads[static_cast<size_t>(selected)].output=routing.getSelectedId()-1;});};
     controller.addItemList({"Generic GM","Akai MPD/MPK","Maschine","Launchpad","BeatStep"},1);controller.setSelectedId(1);controller.onChange=[this]{const int preset=controller.getSelectedId();processor.update([preset](State& s){for(int i=0;i<64;++i){const int local=i%16;const int note=preset==4 ? 11+(local/4)*10+(local%4) : preset==5 ? 36+(3-local/4)*4+local%4 : 36+local;s.pads[static_cast<size_t>(i)].note=note;}});};
     for(auto* c:{&gridCount,&filter,&choke,&routing,&controller})addAndMakeVisible(*c);
-    bpm.setRange(30,300,0.1); bpm.setSliderStyle(juce::Slider::IncDecButtons); bpm.setTextBoxStyle(juce::Slider::TextBoxLeft,false,62,28); bpm.setTextValueSuffix(" BPM"); bpm.onValueChange=[this]{processor.update([this](State& s){s.bpm=bpm.getValue();});};
-    sensitivity.setRange(0,1,0.01); sensitivity.setTextBoxStyle(juce::Slider::NoTextBox,true,0,0); sensitivity.onValueChange=[this]{processor.update([this](State& s){s.sensitivity=static_cast<float>(sensitivity.getValue());});};
-    scroll.setRange(0,1,0.001);scroll.setTextBoxStyle(juce::Slider::NoTextBox,true,0,0);scroll.onValueChange=[this]{repaint();};
+    bpm.setName("BPM");bpm.setRange(30,300,0.1); bpm.setSliderStyle(juce::Slider::IncDecButtons); bpm.setTextBoxStyle(juce::Slider::TextBoxLeft,false,89,29); bpm.setTextValueSuffix(" BPM"); bpm.onValueChange=[this]{processor.update([this](State& s){s.bpm=bpm.getValue();});};
+    sensitivity.setName("sensitivity");sensitivity.setRange(0,1,0.01); sensitivity.setTextBoxStyle(juce::Slider::NoTextBox,true,0,0); sensitivity.onValueChange=[this]{processor.update([this](State& s){s.sensitivity=static_cast<float>(sensitivity.getValue());});};
+    scroll.setName("waveformScroll");scroll.setRange(0,1,0.001);scroll.setTextBoxStyle(juce::Slider::NoTextBox,true,0,0);scroll.onValueChange=[this]{repaint(waveArea);};
     for(auto* c:{&bpm,&sensitivity,&scroll})addAndMakeVisible(*c);
     const std::array<const char*,10> titles {"PITCH","FINE","STRETCH","DRIVE","CUTOFF","RESONANCE","ATTACK","RELEASE","VOLUME","PAN"};
     const std::array<double,10> low {-12,-100,0.5,0,20,0.1,0.002,0.002,0,-1}, high {12,100,2,1,20000,2,0.25,0.5,1.5,1};
     const std::array<float Pad::*,10> members {&Pad::pitch,&Pad::fine,&Pad::stretch,&Pad::drive,&Pad::cutoff,&Pad::resonance,&Pad::attack,&Pad::release,&Pad::gain,&Pad::pan};
     for (size_t i=0;i<knobs.size();++i)
     {
-        auto& k=knobs[i];k.slider.setSliderStyle(juce::Slider::RotaryHorizontalVerticalDrag);k.slider.setTextBoxStyle(juce::Slider::TextBoxBelow,false,62,19);k.slider.setRange(low[i],high[i], i==0?1:0.001); k.slider.setNumDecimalPlacesToDisplay(i==6||i==7?3: i==4||i==1?0:2);
+        auto& k=knobs[i];k.slider.setName(titles[i]);k.slider.setSliderStyle(juce::Slider::RotaryHorizontalVerticalDrag);k.slider.setTextBoxStyle(juce::Slider::TextBoxBelow,false,83,22);k.slider.setRange(low[i],high[i], i==0?1:0.001); k.slider.setNumDecimalPlacesToDisplay(i==4||i==1?0:2);
+        k.slider.setRotaryParameters(juce::MathConstants<float>::pi*1.25f,juce::MathConstants<float>::pi*2.75f,true);
+        if(i==0)k.slider.setTextValueSuffix(" st");
+        if(i==1)k.slider.setTextValueSuffix(" ct");
+        if(i==4)k.slider.setTextValueSuffix(" Hz");
+        if(i==6||i==7)
+        {
+            k.slider.textFromValueFunction=[](double seconds){return juce::String(seconds*1000.0,0)+" ms";};
+            k.slider.valueFromTextFunction=[](const juce::String& value){return value.getDoubleValue()/1000.0;};
+        }
+        k.slider.updateText();
         if(i==4)k.slider.setSkewFactorFromMidPoint(1500);
-        k.label.setText(titles[i],juce::dontSendNotification);k.label.setJustificationType(juce::Justification::centred);k.label.setColour(juce::Label::textColourId,muted);k.label.setFont(juce::Font(juce::FontOptions(11.0f)));
+        k.label.setText(titles[i],juce::dontSendNotification);k.label.setJustificationType(juce::Justification::centred);k.label.setColour(juce::Label::textColourId,studio::secondary);k.label.setFont(studio::font(13.0f,true));
         addAndMakeVisible(k.slider);addAndMakeVisible(k.label);k.slider.onValueChange=[this,i,members]{processor.update([this,i,members](State& s){s.pads[static_cast<size_t>(selected)].*members[i]=static_cast<float>(knobs[i].slider.getValue());});};
     }
-    setResizable(true,true);setResizeLimits(1000,700,1800,1100);setSize(1200,760);timerCallback();startTimerHz(30);
+    setResizable(true,true);setResizeLimits(1000,700,1800,1100);setSize(1200,760);timerCallback();startTimerHz(60);
 }
 Editor::~Editor(){stopTimer();exportMidi.removeMouseListener(this);setLookAndFeel(nullptr);}
 void Editor::toggle(juce::TextButton& b,bool on){b.setToggleState(on,juce::dontSendNotification);}
@@ -113,7 +148,8 @@ void Editor::timerCallback()
 {
     processor.applyMidiLearn();auto s=processor.snapshot();
     if(s!=lastState){lastState=s;if(selected/16!=s->bank)selected=s->bank*16;bpm.setValue(s->bpm,juce::dontSendNotification);sensitivity.setValue(s->sensitivity,juce::dontSendNotification);gridCount.setSelectedId(s->count,juce::dontSendNotification);syncInspector();}
-    split.setEnabled(s->source!=nullptr && !processor.importing() && (stemEngineAvailable() || processor.isSeparating()));
+    if (timerTicks++ % 60 == 0) modelAvailable = stemEngineAvailable();
+    split.setEnabled(s->source!=nullptr && !processor.importing() && (modelAvailable || processor.isSeparating()));
     split.setButtonText(processor.isSeparating()?"Cancel "+juce::String(static_cast<int>(processor.separationProgress()*100))+"%":"Split stems");
     toggle(original,s->focus==0);
     for(size_t i=0;i<4;++i)
@@ -122,63 +158,275 @@ void Editor::timerCallback()
         stemFocus[i].setEnabled(available);stemSolo[i].setEnabled(available);stemMute[i].setEnabled(available);stemLevel[i].setEnabled(available);
         toggle(stemFocus[i],s->focus==static_cast<int>(i+1));toggle(stemSolo[i],s->stemSolo[i]);toggle(stemMute[i],s->stemMute[i]);
         if(!stemLevel[i].isMouseButtonDown())stemLevel[i].setValue(s->stemVolume[i],juce::dontSendNotification);
+        stemMeters[i] = std::max(processor.stemPeak(static_cast<int>(i)), stemMeters[i] * 0.87f);
     }
+    meterLeft = std::max(processor.stereoLevel(0), meterLeft * 0.90f);
+    meterRight = std::max(processor.stereoLevel(1), meterRight * 0.90f);
+    scroll.getProperties().set("visibleFraction",1.0f/zoom);
+    scroll.setEnabled(zoom > 1.0f);
     toggle(sync,s->sync);toggle(level,s->fullLevel);toggle(learn,processor.learning()>=0);toggle(record,processor.isRecording());toggle(smart,s->mode==ChopMode::smart);toggle(grid,s->mode==ChopMode::grid);toggle(manual,s->mode==ChopMode::manual);toggle(snap,s->snap);for(int i=0;i<4;++i)toggle(banks[static_cast<size_t>(i)],s->bank==i);repaint();
 }
 void Editor::resized(){layoutControls();}
 void Editor::layoutControls()
 {
-    const int w=getWidth(),h=getHeight();int x=200;open.setBounds(x,15,112,32);x+=122;bpm.setBounds(x,15,124,32);x+=126;half.setBounds(x,15,36,32);x+=41;twice.setBounds(x,15,36,32);x+=49;sync.setBounds(x,15,90,32);level.setBounds(w-198,15,88,32);learn.setBounds(w-105,15,95,32);
-    const int upper=static_cast<int>(h*0.44);waveArea={176,80,w-190,upper-118};toolbarArea={176,upper-27,w-190,35};
-    split.setBounds(25,91,127,25);original.setBounds(25,119,127,23);
-    const int stemRowHeight=std::max(25,(upper-200)/4);
+    const int w = getWidth(), h = getHeight();
+    constexpr int margin = 14, gap = 11, headerY = 11, controlHeight = 30;
+    const int brandWidth = juce::jlimit(179, 208, w * 17 / 100);
+    const int rightBegin = w - margin - 201;
+    open.setBounds(brandWidth + 14, headerY, 112, controlHeight);
+    transportArea = {open.getRight()+9,headerY-3,365,controlHeight+6};
+    auto transport = transportArea.reduced(4,3);
+    bpm.setBounds(transport.removeFromLeft(151));transport.removeFromLeft(5);
+    half.setBounds(transport.removeFromLeft(43));transport.removeFromLeft(5);
+    twice.setBounds(transport.removeFromLeft(43));transport.removeFromLeft(5);
+    sync.setBounds(transport);
+    level.setBounds(rightBegin,headerY,91,controlHeight);
+    learn.setBounds(rightBegin+98,headerY,103,controlHeight);
+
+    const int topY = 65;
+    const int lowerY = juce::jlimit(324, 480, static_cast<int>(h*0.47));
+    const int sidebarWidth = juce::jlimit(167, 205, static_cast<int>(w*0.16));
+    stemArea = {margin,topY,sidebarWidth,lowerY-topY-gap};
+    auto sidebar = stemArea.reduced(9,8);
+    split.setBounds(sidebar.removeFromTop(25));sidebar.removeFromTop(5);
+    original.setBounds(sidebar.removeFromTop(25));sidebar.removeFromTop(6);
+    controller.setBounds(sidebar.removeFromBottom(26));sidebar.removeFromBottom(4);
+    preset.setBounds(sidebar.removeFromBottom(26));sidebar.removeFromBottom(5);
     for(size_t i=0;i<4;++i)
     {
-        const int y=145+static_cast<int>(i)*stemRowHeight;
-        stemFocus[i].setBounds(25,y,70,19);stemSolo[i].setBounds(98,y,24,19);stemMute[i].setBounds(125,y,24,19);
-        stemLevel[i].setBounds(25,y+18,124,std::max(8,stemRowHeight-19));
+        auto row = sidebar.removeFromTop(sidebar.getHeight()/static_cast<int>(4-i));
+        row.removeFromBottom(3);
+        auto upper = row.removeFromTop(std::min(19,row.getHeight()-9));
+        stemMute[i].setBounds(upper.removeFromRight(21));upper.removeFromRight(3);
+        stemSolo[i].setBounds(upper.removeFromRight(21));upper.removeFromRight(5);
+        stemFocus[i].setBounds(upper.removeFromLeft(std::min(68,upper.getWidth()-20)));
+        upper.removeFromLeft(4);
+        stemMeterAreas[i]=upper.reduced(0,5);
+        stemLevel[i].setBounds(row.reduced(1,0));
     }
-    preset.setBounds(25,upper-54,127,24);controller.setBounds(25,upper-26,127,24);record.setBounds(w-224,63,103,23);exportMidi.setBounds(w-116,63,90,23);
-    int tx=toolbarArea.getX();smart.setBounds(tx,toolbarArea.getY(),96,30);tx+=101;grid.setBounds(tx,toolbarArea.getY(),83,30);tx+=87;gridCount.setBounds(tx,toolbarArea.getY(),66,30);tx+=71;manual.setBounds(tx,toolbarArea.getY(),70,30);tx+=75;snap.setBounds(tx,toolbarArea.getY(),84,30);tx+=90;rechop.setBounds(tx,toolbarArea.getY(),78,30);tx+=123;sensitivity.setBounds(tx,toolbarArea.getY(),std::max(38,std::min(120,w-tx-20)),30);
-    zoomOut.setBounds(w-92,toolbarArea.getY(),31,30);zoomIn.setBounds(w-56,toolbarArea.getY(),31,30);scroll.setBounds(waveArea.getX()+10,waveArea.getBottom()-22,waveArea.getWidth()-20,20);
-    const int bottomY=upper+24,mid=w/2;padArea={16,bottomY,mid-23,h-bottomY-15};inspectorArea={mid+7,bottomY,w-mid-23,h-bottomY-15};
-    for(int i=0;i<4;++i)banks[static_cast<size_t>(i)].setBounds(padArea.getX()+13+i*43,padArea.getY()+41,38,27);
-    auto gridBounds=padArea.reduced(12);gridBounds.removeFromTop(68);const int cellW=gridBounds.getWidth()/4,cellH=gridBounds.getHeight()/4;
-    for(int i=0;i<16;++i)rectangles[static_cast<size_t>(i)]={gridBounds.getX()+(i%4)*cellW+3,gridBounds.getY()+(3-i/4)*cellH+3,cellW-6,cellH-6};
-    int ix=inspectorArea.getX()+12,iy=inspectorArea.getY();reverse.setBounds(inspectorArea.getRight()-164,iy+10,73,26);gate.setBounds(inspectorArea.getRight()-85,iy+10,73,26);
-    const int sliderW=(inspectorArea.getWidth()-24)/5,sliderH=std::max(67,(inspectorArea.getHeight()-130)/2);
-    for(size_t i=0;i<knobs.size();++i){int kx=ix+static_cast<int>(i%5)*sliderW,ky=iy+50+static_cast<int>(i/5)*(sliderH+12);knobs[i].label.setBounds(kx,ky,sliderW,17);knobs[i].slider.setBounds(kx,ky+18,sliderW,sliderH-17);}
-    const int row=inspectorArea.getBottom()-44;const int controlWidth=(inspectorArea.getWidth()-42)/4;filter.setBounds(ix,row,controlWidth,30);choke.setBounds(ix+controlWidth+6,row,controlWidth,30);routing.setBounds(ix+(controlWidth+6)*2,row,controlWidth,30);exportAudio.setBounds(ix+(controlWidth+6)*3,row,controlWidth,30);
+
+    const int waveX = stemArea.getRight()+gap;
+    const int waveWidth = w-margin-waveX;
+    toolbarArea = {waveX,lowerY-gap-controlHeight,waveWidth,controlHeight};
+    waveArea = {waveX,topY,waveWidth,toolbarArea.getY()-topY-7};
+    waveHeader = waveArea.withHeight(31);
+    auto headerControls = waveHeader.reduced(6,3);
+    zoomIn.setBounds(headerControls.removeFromRight(28));headerControls.removeFromRight(5);
+    zoomOut.setBounds(headerControls.removeFromRight(28));headerControls.removeFromRight(6);
+    exportMidi.setBounds(headerControls.removeFromRight(88));headerControls.removeFromRight(6);
+    record.setBounds(headerControls.removeFromRight(96));
+    waveCanvas = waveArea.withY(waveHeader.getBottom()).withBottom(waveArea.getBottom()-19).reduced(6,2);
+    scroll.setBounds(waveArea.getX()+10,waveArea.getBottom()-18,waveArea.getWidth()-20,15);
+    auto chop = toolbarArea;
+    smart.setBounds(chop.removeFromLeft(100)); chop.removeFromLeft(5);
+    grid.setBounds(chop.removeFromLeft(89)); chop.removeFromLeft(5);
+    gridCount.setBounds(chop.removeFromLeft(61)); chop.removeFromLeft(5);
+    manual.setBounds(chop.removeFromLeft(76)); chop.removeFromLeft(5);
+    snap.setBounds(chop.removeFromLeft(87)); chop.removeFromLeft(5);
+    rechop.setBounds(chop.removeFromLeft(80)); chop.removeFromLeft(47);
+    sensitivity.setBounds(chop.removeFromLeft(std::min(155,chop.getWidth())));
+
+    const int padWidth = static_cast<int>((w-2*margin-gap)*0.48);
+    padArea = {margin,lowerY,padWidth,h-lowerY-margin};
+    inspectorArea = {padArea.getRight()+gap,lowerY,w-padArea.getRight()-gap-margin,padArea.getHeight()};
+    auto bankRow = juce::Rectangle<int>(padArea.getX()+12,padArea.getY()+36,220,28);
+    bankArea=bankRow.expanded(2);
+    for(int i=0;i<4;++i) { banks[static_cast<size_t>(i)].setBounds(bankRow.removeFromLeft(49));bankRow.removeFromLeft(3); }
+    auto padContent = padArea.reduced(12,11);
+    padContent.removeFromTop(60);
+    const int padGap=7;
+    const int cellWidth=(padContent.getWidth()-3*padGap)/4;
+    const int cellHeight=(padContent.getHeight()-3*padGap)/4;
+    for(int i=0;i<16;++i)
+        rectangles[static_cast<size_t>(i)]={padContent.getX()+(i%4)*(cellWidth+padGap),padContent.getY()+(3-i/4)*(cellHeight+padGap),cellWidth,cellHeight};
+
+    inspectorHeader = inspectorArea.withHeight(43).reduced(12,5);
+    auto inspectorControls = inspectorHeader;
+    gate.setBounds(inspectorControls.removeFromRight(82));inspectorControls.removeFromRight(6);
+    reverse.setBounds(inspectorControls.removeFromRight(74));inspectorControls.removeFromRight(9);
+    inspectorControls.removeFromLeft(std::min(164,inspectorControls.getWidth()/2));
+    inspectorMeter=inspectorControls.reduced(2,5);
+
+    auto footer=inspectorArea.reduced(12,10);footer=footer.removeFromBottom(31);
+    auto footerControls=footer;
+    const int footerWidth=(footerControls.getWidth()-18)/4;
+    filter.setBounds(footerControls.removeFromLeft(footerWidth));footerControls.removeFromLeft(6);
+    choke.setBounds(footerControls.removeFromLeft(footerWidth));footerControls.removeFromLeft(6);
+    routing.setBounds(footerControls.removeFromLeft(footerWidth));footerControls.removeFromLeft(6);
+    exportAudio.setBounds(footerControls);
+
+    auto knobGrid=inspectorArea.reduced(12,8);
+    knobGrid.removeFromTop(40);
+    knobGrid.setBottom(footer.getY()-7);
+    const int knobColumn=knobGrid.getWidth()/5;
+    const int knobRow=knobGrid.getHeight()/2;
+    for(size_t i=0;i<knobs.size();++i)
+    {
+        auto cell=juce::Rectangle<int>(knobGrid.getX()+static_cast<int>(i%5)*knobColumn,
+                                      knobGrid.getY()+static_cast<int>(i/5)*knobRow,knobColumn,knobRow).reduced(3,3);
+        knobs[i].label.setBounds(cell.removeFromTop(20));
+        knobs[i].slider.setBounds(cell);
+    }
 }
-void Editor::paintPanel(juce::Graphics& g,juce::Rectangle<int> r,juce::String label){g.setColour(panel);g.fillRoundedRectangle(r.toFloat(),6);g.setColour(border);g.drawRoundedRectangle(r.toFloat(),6,1);if(label.isNotEmpty())text(g,label,r.removeFromTop(38).reduced(12,0),12,muted);}
+
+juce::Rectangle<int> Editor::waveformPlot() const { return waveCanvas.reduced(7,5); }
+
+void Editor::paintMeter(juce::Graphics& g, juce::Rectangle<int> r, float value, juce::Colour colour, int segments) const
+{
+    if (r.isEmpty()) return;
+    const float db = juce::Decibels::gainToDecibels(value, -54.0f);
+    const int lit = juce::jlimit(0, segments, static_cast<int>(std::ceil((db+54.0f)/54.0f*segments)));
+    const float step = static_cast<float>(r.getWidth()) / static_cast<float>(segments);
+    for (int i=0;i<segments;++i)
+    {
+        g.setColour(i<lit ? colour.withAlpha(0.95f) : studio::edge.withAlpha(0.72f));
+        g.fillRoundedRectangle(static_cast<float>(r.getX())+i*step,static_cast<float>(r.getY()),std::max(1.0f,step-1.4f),static_cast<float>(r.getHeight()),0.8f);
+    }
+}
+
 void Editor::paint(juce::Graphics& g)
 {
-    g.fillAll(background);const auto s=processor.snapshot();
-    text(g,"CHOP",{17,9,111,32},29,ink);text(g,"STATION",{95,14,105,25},15,accent);text(g,"SAMPLE INSTRUMENT",{18,41,180,15},10,muted);
-    g.setColour(border);g.drawHorizontalLine(60,0.0f,static_cast<float>(getWidth()));
-    text(g,s->source?s->source->name+"  /  "+(s->focus>0?juce::String(stemNames[s->focus-1]):"Original mix"):processor.statusText(),{176,62,getWidth()-430,19},12,muted);
-    text(g,s->focusedAudio()?s->focusedAudio()->key:"--",{getWidth()-320,62,85,18},12,accent,juce::Justification::centredRight);
-    paintPanel(g,{16,80,145,toolbarArea.getBottom()-80},"");
-    paintWaveform(g,*s);text(g,"SENS",{sensitivity.getX()-38,sensitivity.getY(),35,30},10,muted);paintPanel(g,padArea,"PAD BANK");paintPads(g,*s);paintPanel(g,inspectorArea,"");
+    const auto s=processor.snapshot();
+    g.fillAll(studio::chassis);
+    g.setColour(studio::well);g.fillRect(0,0,getWidth(),54);
+    g.setColour(studio::edge);g.drawHorizontalLine(54,0.0f,static_cast<float>(getWidth()));
+    const auto titleFont=studio::font(26,true);
+    const int wordWidth=juce::GlyphArrangement::getStringWidthInt(titleFont,"CHOP")+5;
+    text(g,"CHOP",{14,4,wordWidth,29},26,studio::ink,juce::Justification::centredLeft,true);
+    text(g,"STATION",{14+wordWidth,4,116,29},26,studio::amber,juce::Justification::centredLeft,true);
+    g.setColour(s->source?studio::amber:studio::muted);g.fillEllipse(15.0f,38.0f,6.0f,6.0f);
+    text(g,"SAMPLE INSTRUMENT",{26,32,170,20},11.5f,studio::secondary);
+    studio::surface(g,transportArea.toFloat(),studio::well,6.0f,true);
+
+    studio::surface(g,stemArea.toFloat(),studio::well,8.0f);
+    for(size_t i=0;i<4;++i)paintMeter(g,stemMeterAreas[i],stemMeters[i],studio::stemColours[i+1],4);
+    studio::surface(g,waveArea.toFloat(),studio::well,8.0f,true);
+    const int headerEnd=record.getX()-9;
+    const int keyWidth=65;
+    text(g,s->source?s->source->name+" / "+(s->focus>0?juce::String(stemNames[s->focus-1]):"Original mix"):processor.statusText(),
+         {waveHeader.getX()+10,waveHeader.getY(),std::max(8,headerEnd-keyWidth-waveHeader.getX()-16),waveHeader.getHeight()},13.5f,studio::secondary);
+    text(g,s->focusedAudio()?s->focusedAudio()->key:"--",{headerEnd-keyWidth,waveHeader.getY(),keyWidth,waveHeader.getHeight()},13,studio::amber,juce::Justification::centredRight,false,true);
+    g.setColour(studio::edge.withAlpha(0.8f));g.drawHorizontalLine(waveHeader.getBottom(),static_cast<float>(waveArea.getX()+5),static_cast<float>(waveArea.getRight()-5));
+    paintWaveform(g,*s);
+    text(g,"SENS",{sensitivity.getX()-40,sensitivity.getY(),36,30},11.5f,studio::secondary,juce::Justification::centred);
+
+    studio::surface(g,padArea.toFloat(),studio::well,8.0f);
+    text(g,"PAD BANK",{padArea.getX()+12,padArea.getY()+6,180,25},16,studio::ink,juce::Justification::centredLeft,true);
+    studio::surface(g,bankArea.toFloat(),studio::chassis,6.0f,true);
+    paintPads(g,*s);
+
+    studio::surface(g,inspectorArea.toFloat(),studio::well,8.0f);
     const auto& selectedPad=s->pads[static_cast<size_t>(selected)];
-    text(g,"PAD " + juce::String(selected%16+1).paddedLeft('0',2)+"  /  " + juce::String::charToString(static_cast<juce::juce_wchar>('A'+selected/16)),inspectorArea.withHeight(39).reduced(12,0),16,ink);
-    text(g,selectedPad.source>0?juce::String(stemNames[selectedPad.source-1]):"Mix",{inspectorArea.getX()+102,inspectorArea.getY()+9,60,27},11,stemColours[static_cast<size_t>(selectedPad.source)]);
-    auto meter=juce::Rectangle<int>(inspectorArea.getX()+155,inspectorArea.getY()+19, std::max(20,inspectorArea.getWidth()-340),7);g.setColour(border);g.fillRoundedRectangle(meter.toFloat(),3);g.setColour(accent);g.fillRoundedRectangle(meter.withWidth(static_cast<int>(meter.getWidth()*juce::jlimit(0.f,1.f,processor.level()))).toFloat(),3);
-    if(processor.importing()||processor.isSeparating())text(g,processor.isSeparating()?"Separating stems locally...":"Analyzing audio...",waveArea.withHeight(24).reduced(10,0),13,accent);
-    else if(processor.statusText().startsWith("Stem separation failed"))text(g,processor.statusText(),waveArea.withHeight(24).reduced(10,0),13,accent);
+    const auto padText="PAD "+juce::String(selected%16+1).paddedLeft('0',2)+" / "+juce::String::charToString(static_cast<juce::juce_wchar>('A'+selected/16));
+    text(g,padText,{inspectorHeader.getX(),inspectorHeader.getY(),103,inspectorHeader.getHeight()},15.5f,studio::ink,juce::Justification::centredLeft,true,true);
+    text(g,selectedPad.source>0?juce::String(stemNames[selectedPad.source-1]):"Mix",{inspectorHeader.getX()+107,inspectorHeader.getY(),54,inspectorHeader.getHeight()},13,studio::stemColours[static_cast<size_t>(selectedPad.source)]);
+    if(inspectorMeter.getWidth()>20)
+    {
+        auto meter=inspectorMeter;
+        auto left=meter.removeFromTop(meter.getHeight()/2).reduced(0,2);meter.reduce(0,2);
+        text(g,"L",left.removeFromLeft(11),9,studio::secondary,juce::Justification::centred,false,true);
+        text(g,"R",meter.removeFromLeft(11),9,studio::secondary,juce::Justification::centred,false,true);
+        paintMeter(g,left,meterLeft,studio::amber,20);
+        paintMeter(g,meter,meterRight,studio::amber,20);
+    }
+    g.setColour(studio::edge);g.drawHorizontalLine(inspectorHeader.getBottom()+4,static_cast<float>(inspectorArea.getX()+12),static_cast<float>(inspectorArea.getRight()-12));
+    if(processor.importing()||processor.isSeparating())
+        text(g,processor.isSeparating()?"Separating stems locally...":"Analyzing audio...",waveCanvas.withHeight(23).reduced(9,1),12,studio::amber);
+    else if(processor.statusText().startsWith("Stem separation failed"))
+        text(g,processor.statusText(),waveCanvas.withHeight(23).reduced(9,1),12,studio::amber);
 }
 void Editor::paintWaveform(juce::Graphics& g,const State& s)
 {
-    paintPanel(g,waveArea,"");auto inner=waveArea.reduced(8,12);inner.removeFromBottom(19);
-    if(!s.focusedAudio()){text(g,"DROP WAV OR MP3 HERE",inner,22,muted,juce::Justification::centred);return;}
-    const double visible=1.0/zoom,offset=scroll.getValue()*(1-visible);const auto& a=*s.focusedAudio();
-    const int n=a.audio.getNumSamples();const float mid=static_cast<float>(inner.getCentreY()),height=inner.getHeight()*0.42f;
-    g.setColour(border);g.drawHorizontalLine(inner.getCentreY(),static_cast<float>(inner.getX()),static_cast<float>(inner.getRight()));
-    g.setColour(stemColours[static_cast<size_t>(s.focus)].withAlpha(0.8f));
+    studio::surface(g,waveCanvas.toFloat(),studio::chassis,5.0f,true);
+    const auto inner=waveformPlot();
+    if(inner.isEmpty())return;
+    if(!s.focusedAudio())
+    {
+        text(g,"Drop WAV or MP3 here",inner.withHeight(inner.getHeight()-22),19.0f,studio::secondary,juce::Justification::centred,true);
+        text(g,"or choose Import audio",inner.translated(0,20),11.5f,studio::muted,juce::Justification::centred);
+        return;
+    }
+    const double visible=1.0/zoom,offset=scroll.getValue()*(1-visible);
+    const auto& a=*s.focusedAudio();
+    const int n=a.audio.getNumSamples();if(n<=0)return;
+    const float mid=static_cast<float>(inner.getCentreY()+5),height=inner.getHeight()*0.40f;
+    const auto colour=studio::stemColours[static_cast<size_t>(s.focus)];
+    auto xFor=[&](int sample){return inner.getX()+static_cast<float>((static_cast<double>(sample)/n-offset)/visible*inner.getWidth());};
     g.saveState();g.reduceClipRegion(inner);
-    if(!a.peaks.empty())for(int px=0;px<inner.getWidth();++px){const int bin=juce::jlimit(0,static_cast<int>(a.peaks.size())-1,static_cast<int>((offset+visible*px/inner.getWidth())*a.peaks.size()));const float v=juce::jlimit(0.f,1.f,a.peaks[static_cast<size_t>(bin)])*height;g.drawVerticalLine(inner.getX()+px,mid-v,mid+v);}
-    for(int i=0;i<64;++i){const auto& p=s.pads[static_cast<size_t>(i)];if(p.end<=p.start||p.source!=s.focus)continue;const double pos=(static_cast<double>(p.start)/n-offset)/visible;if(pos<0||pos>1)continue;const int x=inner.getX()+static_cast<int>(pos*inner.getWidth());g.setColour(i==selected?ink:stemColours[static_cast<size_t>(s.focus)].withAlpha(0.55f));g.drawVerticalLine(x,static_cast<float>(inner.getY()),static_cast<float>(inner.getBottom()));g.fillRoundedRectangle(static_cast<float>(x+1),static_cast<float>(inner.getY()+2),22,17,2);text(g,juce::String(i+1),{x+1,inner.getY()+2,22,17},11,background,juce::Justification::centred);}
-    const int play=processor.playhead();if(play>=0){const auto pos=(static_cast<double>(play)/n-offset)/visible;if(pos>=0&&pos<=1){g.setColour(ink);g.drawVerticalLine(inner.getX()+static_cast<int>(pos*inner.getWidth()),static_cast<float>(inner.getY()),static_cast<float>(inner.getBottom()));}}
+
+    // The grid is in the display, not in the control header or the scroll strip.
+    for(int i=0;i<=32;++i)
+    {
+        const int x=inner.getX()+i*inner.getWidth()/32;
+        g.setColour(studio::edge.withAlpha(i%4==0?0.55f:0.22f));
+        g.drawVerticalLine(x,static_cast<float>(inner.getY()),static_cast<float>(inner.getBottom()));
+    }
+    for(int i=1;i<6;++i)
+    {
+        const int y=inner.getY()+i*inner.getHeight()/6;
+        g.setColour(studio::edge.withAlpha(i==3?0.5f:0.18f));
+        g.drawHorizontalLine(y,static_cast<float>(inner.getX()),static_cast<float>(inner.getRight()));
+    }
+
+    const auto& chosen=s.pads[static_cast<size_t>(selected)];
+    if(chosen.source==s.focus&&chosen.end>chosen.start)
+    {
+        const float start=juce::jlimit(static_cast<float>(inner.getX()),static_cast<float>(inner.getRight()),xFor(chosen.start));
+        const float end=juce::jlimit(start,static_cast<float>(inner.getRight()),xFor(chosen.end));
+        g.setColour(colour.withAlpha(0.095f));
+        g.fillRect(start,static_cast<float>(inner.getY()),end-start,static_cast<float>(inner.getHeight()));
+    }
+
+    // Peak data belongs to the source. Scaling the view has no effect on playback gain.
+    const float normal=std::max(0.025f,sourcePeak(a));
+    juce::Path envelope;
+    envelope.startNewSubPath(static_cast<float>(inner.getX()),mid);
+    for(int px=0;px<inner.getWidth();++px)
+    {
+        const auto magnitude=peakAt(a,offset+visible*px/inner.getWidth());
+        envelope.lineTo(static_cast<float>(inner.getX()+px),mid-juce::jlimit(0.f,1.f,magnitude/normal)*height);
+    }
+    for(int px=inner.getWidth()-1;px>=0;--px)
+    {
+        const auto magnitude=peakAt(a,offset+visible*px/inner.getWidth());
+        envelope.lineTo(static_cast<float>(inner.getX()+px),mid+juce::jlimit(0.f,1.f,magnitude/normal)*height);
+    }
+    envelope.closeSubPath();
+    juce::ColourGradient waveFill(colour.withAlpha(0.78f),static_cast<float>(inner.getX()),static_cast<float>(inner.getY()),colour.withAlpha(0.36f),static_cast<float>(inner.getX()),mid,false);
+    g.setGradientFill(waveFill);g.fillPath(envelope);
+    g.setColour(colour.withAlpha(0.9f));g.strokePath(envelope,juce::PathStrokeType(0.55f));
+    g.setColour(colour.withAlpha(0.52f));g.drawHorizontalLine(static_cast<int>(mid),static_cast<float>(inner.getX()),static_cast<float>(inner.getRight()));
+
+    // Marker flags are clipped inside the waveform canvas. At dense grid resolutions
+    // keep all marker lines but suppress colliding labels, except for the selected slice.
+    for(int i=0;i<64;++i)
+    {
+        const auto& p=s.pads[static_cast<size_t>(i)];
+        if(p.end<=p.start||p.source!=s.focus)continue;
+        const float x=xFor(p.start);
+        if(x<float(inner.getX())||x>=float(inner.getRight()))continue;
+        const bool selectedMarker=i==selected;
+        const auto markerColour=selectedMarker?studio::white:colour;
+        g.setColour(markerColour.withAlpha(selectedMarker?0.96f:0.72f));
+        g.drawVerticalLine(static_cast<int>(x),static_cast<float>(inner.getY()),static_cast<float>(inner.getBottom()));
+        if(!selectedMarker&&xFor(p.end)-x<21.0f)continue;
+        const int flagX=juce::jlimit(inner.getX(),inner.getRight()-21,static_cast<int>(x));
+        const float y=static_cast<float>(inner.getY()+2);
+        juce::Path flag;
+        flag.startNewSubPath(static_cast<float>(flagX),y);
+        flag.lineTo(static_cast<float>(flagX+21),y);
+        flag.lineTo(static_cast<float>(flagX+21),y+11.0f);
+        flag.lineTo(static_cast<float>(flagX),y+17.0f);
+        flag.closeSubPath();
+        g.setColour(markerColour);g.fillPath(flag);
+        text(g,juce::String(i+1),{flagX,static_cast<int>(y),21,13},11,studio::chassis,juce::Justification::centred,true,true);
+    }
+    const int play=processor.playhead();
+    if(play>=0&&processor.playheadSource()==s.focus)
+    {
+        const float x=xFor(play);
+        if(x>=inner.getX()&&x<inner.getRight()) {g.setColour(studio::amber);g.drawVerticalLine(static_cast<int>(x),static_cast<float>(inner.getY()),static_cast<float>(inner.getBottom()));}
+    }
     g.restoreState();
 }
 void Editor::paintPads(juce::Graphics& g,const State& s)
@@ -187,24 +435,70 @@ void Editor::paintPads(juce::Graphics& g,const State& s)
     {
         const int id=s.bank*16+i;
         const auto& p=s.pads[static_cast<size_t>(id)];
-        const auto r=rectangles[static_cast<size_t>(i)];
+        const auto hitArea=rectangles[static_cast<size_t>(i)];
         const bool active=processor.padActive(id);
-        const auto colour=stemColours[static_cast<size_t>(p.source)];
-        g.setColour(active?colour.withAlpha(0.6f):juce::Colour(0xff26262d));g.fillRoundedRectangle(r.toFloat(),6);
-        g.setColour(id==selected?ink:active?colour:border);g.drawRoundedRectangle(r.toFloat(),6,id==selected?2.f:1.f);
-        text(g,juce::String(i+1).paddedLeft('0',2),r.withHeight(23).reduced(8,1),13,ink);
-        text(g,juce::MidiMessage::getMidiNoteName(p.note,true,true,3),r.withHeight(23).reduced(8,1),11,muted,juce::Justification::centredRight);
-        if(p.choke>0)text(g,"G"+juce::String(p.choke),r.withY(r.getBottom()-20).withHeight(18).reduced(8,0),10,colour);
+        const bool isSelected=id==selected, isHovered=id==hovered, isPressed=id==pressed;
+        const auto colour=studio::stemColours[static_cast<size_t>(juce::jlimit(0,4,p.source))];
         const auto* source=s.audioFor(p.source);
-        if(source&&p.end>p.start&&!source->peaks.empty())
+        const bool hasAudio=source&&p.end>p.start&&!source->peaks.empty();
+        const float maxPeak=hasAudio?slicePeak(*source,p):0.0f;
+        const float fullPeak=hasAudio?sourcePeak(*source):0.0f;
+        const bool low=hasAudio&&maxPeak<std::max(0.005f,fullPeak*0.035f);
+        auto r=hitArea.toFloat();
+        if(isPressed)r=r.reduced(r.getWidth()*0.01f,r.getHeight()*0.01f);
+        g.setColour(juce::Colours::black.withAlpha(0.5f));g.fillRoundedRectangle(r.translated(0,1.8f),8);
+        auto base=studio::raised;
+        if(isHovered)base=base.brighter(0.13f);
+        if(active)base=base.interpolatedWith(colour,0.17f);
+        if(isPressed)base=base.darker(0.09f);
+        if(!hasAudio)base=base.interpolatedWith(studio::well,0.38f);
+        studio::surface(g,r,base,8.0f);
+        if((!hasAudio||low)&&!isSelected&&!active)
         {
-            const auto& peaks=source->peaks;auto area=r.reduced(10,23);g.setColour(colour.withAlpha(0.75f));
-            for(int k=0;k<area.getWidth();++k)
+            juce::Path outline, dashedOutline;
+            outline.addRoundedRectangle(r.reduced(2.1f),6.0f);
+            const float dashes[]={3.5f,3.5f};
+            juce::PathStrokeType(0.8f).createDashedStroke(dashedOutline,outline,dashes,2);
+            g.setColour(studio::muted.withAlpha(0.48f));g.fillPath(dashedOutline);
+        }
+        if(isSelected||active)
+        {
+            const auto ring=isSelected?studio::white:colour;
+            g.setColour(ring.withAlpha(isSelected?0.075f:0.12f));g.drawRoundedRectangle(r.expanded(1.0f),8.5f,2.4f);
+            g.setColour(ring);g.drawRoundedRectangle(r.reduced(0.9f),7.0f,isSelected?2.0f:1.2f);
+        }
+        auto ri=r.toNearestInt();
+        auto heading=ri.removeFromTop(24).reduced(9,1);
+        text(g,juce::String(i+1).paddedLeft('0',2),heading,16,isSelected?studio::white:studio::ink,juce::Justification::centredLeft,true,true);
+        text(g,juce::MidiMessage::getMidiNoteName(p.note,true,true,3),heading,13,studio::secondary,juce::Justification::centredRight,false,true);
+        auto mini=r.toNearestInt().reduced(11,6);mini.removeFromTop(22);mini.removeFromBottom(p.choke>0?13:5);
+        if(p.choke>0)text(g,"G"+juce::String(p.choke),r.toNearestInt().withY(r.toNearestInt().getBottom()-18).withHeight(15).reduced(9,0),10,colour,juce::Justification::centredLeft,false,true);
+        if(!hasAudio||low)
+        {
+            juce::Path dash;
+            const float dashY=static_cast<float>(mini.getCentreY());
+            dash.startNewSubPath(static_cast<float>(mini.getX()),dashY);dash.lineTo(static_cast<float>(mini.getRight()),dashY);
+            juce::Path dashed;
+            const float lengths[]={4.0f,4.0f};
+            juce::PathStrokeType(0.9f).createDashedStroke(dashed,dash,lengths,2);
+            g.setColour(studio::muted.withAlpha(0.8f));g.fillPath(dashed);
+            const auto label=hasAudio?"LOW LEVEL":"EMPTY";
+            auto labelArea=mini.withHeight(16).withCentre(mini.getCentre());
+            g.setColour(base);g.fillRect(labelArea.withSizeKeepingCentre(hasAudio?68:50,16));
+            text(g,label,labelArea,10.5f,studio::muted,juce::Justification::centred,true);
+        }
+        else if(!mini.isEmpty())
+        {
+            const float normal=std::max(0.008f,fullPeak);
+            const float middle=static_cast<float>(mini.getCentreY());
+            const float amplitude=std::max(2.0f,mini.getHeight()*0.44f);
+            const int n=source->audio.getNumSamples();
+            g.setColour(colour.withAlpha(0.88f));
+            for(int k=0;k<mini.getWidth();++k)
             {
-                const int sample=p.start+(p.end-p.start)*k/std::max(1,area.getWidth());
-                int bin=juce::jlimit(0,static_cast<int>(peaks.size())-1,static_cast<int>(static_cast<double>(sample)/source->audio.getNumSamples()*peaks.size()));
-                float v=juce::jlimit(0.f,1.f,peaks[static_cast<size_t>(bin)])*area.getHeight()*0.42f;
-                g.drawVerticalLine(area.getX()+k,area.getCentreY()-v,area.getCentreY()+v);
+                const double sample=p.start+static_cast<double>(p.end-p.start)*k/std::max(1,mini.getWidth());
+                const float v=juce::jlimit(0.f,1.f,peakAt(*source,sample/n)/normal)*amplitude;
+                g.drawVerticalLine(mini.getX()+k,middle-std::max(0.35f,v),middle+std::max(0.35f,v));
             }
         }
     }
@@ -229,11 +523,11 @@ void Editor::mouseDown(const juce::MouseEvent& e)
             });
             return;
         }
-        pressed = pad; exporting = false; processor.triggerPad(pad, true); return;
+        pressed = pad; exporting = false; processor.triggerPad(pad, true); repaint(padArea); return;
     }
-    if (!waveArea.contains(e.getPosition())) return;
+    if (!waveCanvas.contains(e.getPosition())) return;
     if (!s->focusedAudio()) { browse(); return; }
-    const auto inner = waveArea.reduced(8, 12);
+    const auto inner = waveformPlot();
     const double visible = 1.0 / zoom, offset = scroll.getValue() * (1 - visible);
     for (int i = 1; i < 64; ++i)
     {
@@ -266,7 +560,7 @@ void Editor::mouseDrag(const juce::MouseEvent& e)
     if (marker >= 0)
     {
         const auto s = processor.snapshot(); if (!s->focusedAudio()) return;
-        const auto inner = waveArea.reduced(8, 12);
+        const auto inner = waveformPlot();
         const double visible = 1.0 / zoom, offset = scroll.getValue() * (1 - visible);
         const int sample = static_cast<int>((offset + visible * (e.x - inner.getX()) / inner.getWidth()) * s->focusedAudio()->audio.getNumSamples());
         processor.moveBoundary(marker, sample);
@@ -276,5 +570,14 @@ void Editor::mouseDrag(const juce::MouseEvent& e)
         exporting = true; auto f = processor.exportPad(pressed); if (f.existsAsFile()) performExternalDragDropOfFiles({f.getFullPathName()}, false, this);
     }
 }
-void Editor::mouseUp(const juce::MouseEvent&){if(pressed>=0)processor.triggerPad(pressed,false);pressed=-1;marker=-1;exporting=false;}
+void Editor::mouseMove(const juce::MouseEvent& e)
+{
+    const int hit=hitPad(e.getPosition());
+    if(hit==hovered)return;
+    hovered=hit;
+    setMouseCursor(hit>=0?juce::MouseCursor::PointingHandCursor:juce::MouseCursor::NormalCursor);
+    repaint(padArea);
+}
+void Editor::mouseExit(const juce::MouseEvent&){hovered=-1;setMouseCursor(juce::MouseCursor::NormalCursor);repaint(padArea);}
+void Editor::mouseUp(const juce::MouseEvent&){if(pressed>=0)processor.triggerPad(pressed,false);pressed=-1;marker=-1;exporting=false;repaint(padArea);}
 }

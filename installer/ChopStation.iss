@@ -1,5 +1,5 @@
 #define AppName "Chop Station"
-#define AppVersion "0.1.1"
+#define AppVersion "0.2.0"
 #define AppPublisher "Chop Station"
 #define StandaloneDir "build\ChopStation_artefacts\Release\Standalone"
 #define VstDir "build\ChopStation_artefacts\Release\VST3\Chop Station.vst3"
@@ -51,6 +51,8 @@ Source: "{#StandaloneDir}\DEMUCS-LICENSE.txt"; DestDir: "{commoncf64}\VST3\Chop 
 Source: "{#StandaloneDir}\MODEL-NOTICE.md"; DestDir: "{commoncf64}\VST3\Chop Station.vst3\Contents\x86_64-win"; Flags: ignoreversion
 Source: "{#StandaloneDir}\ONNXRuntime-LICENSE.txt"; DestDir: "{commoncf64}\VST3\Chop Station.vst3\Contents\x86_64-win"; Flags: ignoreversion
 Source: "{#StandaloneDir}\ONNXRuntime-ThirdPartyNotices.txt"; DestDir: "{commoncf64}\VST3\Chop Station.vst3\Contents\x86_64-win"; Flags: ignoreversion
+Source: "{#StandaloneDir}\Inter-LICENSE.txt"; DestDir: "{commoncf64}\VST3\Chop Station.vst3\Contents\x86_64-win"; Flags: ignoreversion
+Source: "{#StandaloneDir}\JetBrainsMono-OFL.txt"; DestDir: "{commoncf64}\VST3\Chop Station.vst3\Contents\x86_64-win"; Flags: ignoreversion
 ; The signed Microsoft runtime prerequisite is extracted only when needed.
 Source: "dependencies\vc_redist.x64.exe"; Flags: dontcopy
 

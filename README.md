@@ -2,7 +2,7 @@
 
 <img src="assets/chop-station-icon.png" width="112" alt="Chop Station application icon">
 
-Chop Station is a native JUCE sampler instrument that turns imported audio into playable slices, with optional offline AI separation into drums, bass, vocals and other instruments. Windows x64 VST3 is the first tested build target, with a standalone application for local development. macOS VST3 and AU are configured for later platform builds.
+Chop Station is a native JUCE sampler instrument that turns imported audio into playable slices, with optional offline AI separation into drums, bass, vocals and other instruments. Windows x64 VST3 and standalone are the tested build targets. macOS VST3 and AU are configured for later platform builds.
 
 ![Chop Station Windows editor and stem mixer](docs/chop-station-preview.png)
 
@@ -23,6 +23,7 @@ The [v0.1.0 VST3 ZIP](https://github.com/N-Aymane/chop-station/releases/download
 
 ## Features
 
+- Graphite studio interface with tactile pads, precision rotary controls, a dedicated waveform toolbar, colored stem meters and responsive layouts.
 - WAV and MP3 import, waveform zoom, tempo/key estimates, and smart, equal-grid or manual slicing.
 - Four banks of 16 pads, MIDI Learn, velocity and full-level modes, and 32 preallocated stereo voices.
 - Per-pad playback mode, choke group, pitch, granular stretch, filter, drive, envelope, volume, pan and output routing.
@@ -90,6 +91,8 @@ The full-precision HTDemucs model runs on CPU. Processing time depends on hardwa
 
 ## Local validation
 
+Version 0.2.0 passed automated editor layout checks at 1000 × 700, 1200 × 760 and 1800 × 1100, including parameter readout conversion. Native editor captures were also checked with the original mix and separated vocal audio. The redesigned VST3 passed pluginval strictness level 5.
+
 The Windows x64 release was built with MSVC 2022 and passed pluginval strictness level 5. The core smoke test checks WAV import, MIDI playback, 16/32-pad slicing, marker edits and embedded state. An additional MP3 test verified decoded audio. Two 30-second synthetic impulse-fixture runs completed offline with four aligned stems in 47.1–50.3 seconds on an Intel Core i5-11400H. The result was finite, played through MIDI, and restored from embedded project state. The normalized stem-sum RMS error against the synthetic fixture was 0.668; this nonmusical signal is outside the model's intended music domain, so it is not an evaluation of musical isolation quality.
 
 ### Real-music AI test
@@ -118,3 +121,5 @@ The [52-second demonstration video](https://github.com/N-Aymane/chop-station/rel
 ## Licensing and dependencies
 
 The Chop Station source is publicly available for inspection. A project-level license has not been selected. JUCE is available under its [AGPLv3 and commercial licensing options](https://juce.com/get-juce/). ONNX Runtime and HTDemucs retain their respective upstream licenses; the model attribution and Demucs license are included in this repository.
+
+The editor embeds Inter and JetBrains Mono under the SIL Open Font License. Their notices are included in [assets/fonts](assets/fonts) and the Windows installation.

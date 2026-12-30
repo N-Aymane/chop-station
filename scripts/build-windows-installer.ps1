@@ -44,7 +44,7 @@ try {
         if (!(Test-Path -LiteralPath $file -PathType Leaf)) { throw "Required installer input is missing: $file" }
     }
 
-    foreach ($name in @('htdemucs.onnx', 'onnxruntime.dll', 'DEMUCS-LICENSE.txt', 'MODEL-NOTICE.md', 'ONNXRuntime-LICENSE.txt', 'ONNXRuntime-ThirdPartyNotices.txt')) {
+    foreach ($name in @('htdemucs.onnx', 'onnxruntime.dll', 'DEMUCS-LICENSE.txt', 'MODEL-NOTICE.md', 'ONNXRuntime-LICENSE.txt', 'ONNXRuntime-ThirdPartyNotices.txt', 'Inter-LICENSE.txt', 'JetBrainsMono-OFL.txt')) {
         $standaloneHash = (Get-FileHash -LiteralPath (Join-Path $standalone $name) -Algorithm SHA256).Hash
         $vstHash = (Get-FileHash -LiteralPath (Join-Path $vst $name) -Algorithm SHA256).Hash
         if ($standaloneHash -ne $vstHash) { throw "Standalone and VST3 assets do not match: $name" }

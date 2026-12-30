@@ -15,6 +15,8 @@
 | Windows installer | Installed successfully into Program Files and the standard VST3 directory, without a restart |
 | Installed standalone | Launched successfully with a responsive main window |
 | Installed VST3 | Pluginval strictness level 5 passed from the system VST3 directory |
+| v0.2.0 editor layout | Passed bounds and overlap checks at 1000 × 700, 1200 × 760 and 1800 × 1100 |
+| v0.2.0 native UI | Original mix and vocal stem captures inspected; parameter unit conversion and empty-pad display checked |
 
 ## Run the core tests
 

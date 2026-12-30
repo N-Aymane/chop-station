@@ -10,6 +10,7 @@ Chop Station is a native C++17 JUCE instrument. CMake builds the shared instrume
 | `Source/SliceAnalysis.*` | Waveform peaks, transient detection, estimated tempo and key, slicing and zero-crossing adjustment |
 | `Source/StemSeparation.*` | Local ONNX Runtime session, resampling, overlapped HTDemucs inference and the four resulting audio buffers |
 | `Source/Editor.*` | File import, waveform editing, stem mixer, pad matrix, controls, preset and export interactions |
+| `Source/StudioTheme.*` | Native JUCE control styling, embedded typography, hardware-inspired controls and readouts |
 | `Tests/Smoke.cpp` | Core sampler tests, optional MP3 import test, offline model benchmark and editor snapshot |
 
 ## Audio and worker flow
@@ -30,6 +31,8 @@ flowchart TD
 ```
 
 The processor publishes a new state snapshot when audio, slices, parameters or mixer settings change. The audio callback protects the currently read snapshot with an atomic hazard pointer. Older snapshots are reclaimed by the writer after they are no longer visible to the audio thread. Pad mouse events enter a bounded queue; note messages are parsed directly from MIDI buffer bytes. The callback renders preallocated voices and avoids explicit dynamic allocation or mutex acquisition. This design has been smoke-tested, but dedicated real-time allocation instrumentation remains pending.
+
+The processor publishes stem and stereo peak levels and the current playback source through atomic values for the editor's meters and waveform playhead.
 
 An import generation and separation generation prevent stale worker results from replacing the current audio. Separation uses one background worker and can be cancelled between inference chunks.
 

@@ -9,6 +9,34 @@ bool check(bool result, const char* description)
     std::cout << (result ? "PASS " : "FAIL ") << description << '\n';
     return result;
 }
+
+bool controlsFit(juce::AudioProcessorEditor& editor, int width, int height)
+{
+    editor.setSize(width,height);
+    bool valid=true;
+    const auto bounds=editor.getLocalBounds();
+    auto interactive=[](const juce::Component* child) {
+        return child->isVisible() && dynamic_cast<const juce::ResizableCornerComponent*>(child)==nullptr;
+    };
+    for(int i=0;i<editor.getNumChildComponents();++i)
+    {
+        const auto* child=editor.getChildComponent(i);
+        if(!interactive(child))continue;
+        if(child->getBounds().isEmpty()||!bounds.contains(child->getBounds()))
+        {
+            std::cout<<"Control outside editor: "<<child->getName()<<'\n';valid=false;
+        }
+        for(int j=i+1;j<editor.getNumChildComponents();++j)
+        {
+            const auto* other=editor.getChildComponent(j);
+            if(interactive(other)&&child->getBounds().intersects(other->getBounds()))
+            {
+                std::cout<<"Overlapping controls: "<<child->getName()<<" / "<<other->getName()<<'\n';valid=false;
+            }
+        }
+    }
+    return valid;
+}
 }
 
 int main(int argc, char** argv)
@@ -124,6 +152,21 @@ int main(int argc, char** argv)
         juce::PNGImageFormat png;
         auto output = juce::File(juce::String::fromUTF8(argv[1])).createOutputStream();
         ok &= check(output && png.writeImageToStream(image, *output), "Standalone editor render");
+    }
+    {
+        std::unique_ptr<juce::AudioProcessorEditor> editor(restored.createEditor());
+        ok &= check(controlsFit(*editor,1200,760),"Default 1200x760 editor controls fit without overlap");
+        ok &= check(controlsFit(*editor,1000,700),"Minimum 1000x700 editor controls fit without overlap");
+        ok &= check(controlsFit(*editor,1800,1100),"Large editor controls fit without overlap");
+        juce::Slider* attack=nullptr;
+        for(int i=0;i<editor->getNumChildComponents();++i)
+            if(auto* slider=dynamic_cast<juce::Slider*>(editor->getChildComponent(i));slider&&slider->getName()=="ATTACK")attack=slider;
+        ok &= check(attack&&attack->getTextFromValue(0.002)=="2 ms","Attack readout uses real milliseconds");
+        if(attack)
+        {
+            attack->setValue(attack->getValueFromText("17 ms"),juce::sendNotificationSync);
+            ok &= check(std::abs(restored.snapshot()->pads[0].attack-0.017f)<0.0001f,"Entering milliseconds changes the underlying seconds value");
+        }
     }
     return ok ? 0 : 1;
 }

@@ -16,7 +16,14 @@ Processor::Processor() : AudioProcessor(BusesProperties().withOutput("Master", j
 }
 Processor::~Processor() { ++separationGeneration; ++importGeneration; workers.removeAllJobs(true, -1); }
 void Processor::prepareToPlay(double rate, int) { sampleRate = rate; voices = {}; }
-void Processor::releaseResources() { voices = {}; }
+void Processor::releaseResources()
+{
+    voices = {};
+    peak.store(0); leftPeak.store(0); rightPeak.store(0);
+    currentSample.store(-1); currentSource.store(-1);
+    for (auto& value : stemPeaks) value.store(0);
+    for (auto& active : activePads) active.store(false);
+}
 bool Processor::isBusesLayoutSupported(const BusesLayout& layout) const
 {
     if (layout.getMainOutputChannelSet() != juce::AudioChannelSet::stereo()) return false;
@@ -234,6 +241,7 @@ void Processor::render(const State& state, juce::AudioBuffer<float>& output, int
         const float filterScale = 1.0f / (1.0f + damping * f + f * f);
         const int bus = juce::jlimit(0, getBusCount(false) - 1, p.output);
         const int target = getBus(false, bus)->isEnabled() ? getChannelIndexInProcessBlockBuffer(false, bus, 0) : 0;
+        float voicePeak = 0.0f;
         for (int i = start; i < start + count; ++i)
         {
             if ((!stretching && (v.position < p.start || v.position >= p.end)) || (stretching && v.elapsed >= v.duration) || v.releaseGain <= 0)
@@ -267,8 +275,15 @@ void Processor::render(const State& state, juce::AudioBuffer<float>& output, int
                 r = filterSample(r, v.filterR, v.bandR);
             }
             const float gain = env * p.gain * v.velocity * stemGain;
-            output.addSample(target, i, l * gain * panL); output.addSample(target + 1, i, r * gain * panR);
+            const float sampleL = l * gain * panL, sampleR = r * gain * panR;
+            output.addSample(target, i, sampleL); output.addSample(target + 1, i, sampleR);
+            voicePeak = std::max(voicePeak, std::max(std::abs(sampleL), std::abs(sampleR)));
             v.position += p.reverse ? -v.step : v.step; v.elapsed += 1;
+        }
+        if (p.source >= 1 && p.source <= 4)
+        {
+            auto& meter = blockStemPeaks[static_cast<size_t>(p.source - 1)];
+            meter = std::max(meter, voicePeak);
         }
     }
 }
@@ -276,6 +291,7 @@ void Processor::processBlock(juce::AudioBuffer<float>& audio, juce::MidiBuffer& 
 {
     juce::ScopedNoDenormals noDenormals;
     audio.clear();
+    blockStemPeaks.fill(0.0f);
     const State* s=nullptr;
     for(int attempt=0;attempt<4;++attempt)
     {
@@ -312,8 +328,17 @@ void Processor::processBlock(juce::AudioBuffer<float>& audio, juce::MidiBuffer& 
     render(*s,audio, cursor, audio.getNumSamples() - cursor);
     for (auto& active : activePads) active.store(false);
     currentSample.store(-1);
-    for (auto& v : voices) if (v.source) { activePads[static_cast<size_t>(v.pad)].store(true); currentSample.store(static_cast<int>(v.position)); }
-    peak.store(audio.getMagnitude(0, audio.getNumSamples()));
+    currentSource.store(-1);
+    for (auto& v : voices) if (v.source) { activePads[static_cast<size_t>(v.pad)].store(true); currentSample.store(static_cast<int>(v.position)); currentSource.store(v.settings.source); }
+    float l = 0.0f, r = 0.0f;
+    for (int channel = 0; channel + 1 < audio.getNumChannels(); channel += 2)
+    {
+        l = std::max(l, audio.getMagnitude(channel, 0, audio.getNumSamples()));
+        r = std::max(r, audio.getMagnitude(channel + 1, 0, audio.getNumSamples()));
+    }
+    leftPeak.store(l); rightPeak.store(r);
+    peak.store(std::max(l, r));
+    for (size_t i = 0; i < stemPeaks.size(); ++i) stemPeaks[i].store(blockStemPeaks[i]);
     if (recordActive.load()) recordClock += audio.getNumSamples();
     midi.clear(); hazard.store(nullptr, std::memory_order_seq_cst);
 }

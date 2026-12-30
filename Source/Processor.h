@@ -79,7 +79,10 @@ public:
     bool isRecording() const { return recordRequested.load(); }
     bool padActive(int pad) const { return activePads[static_cast<size_t>(pad)].load(); }
     float level() const { return peak.load(); }
+    float stereoLevel(int channel) const { return channel == 0 ? leftPeak.load() : rightPeak.load(); }
+    float stemPeak(int stem) const { return stem >= 0 && stem < 4 ? stemPeaks[static_cast<size_t>(stem)].load() : 0.0f; }
     int playhead() const { return currentSample.load(); }
+    int playheadSource() const { return currentSource.load(); }
     bool importing() const { return busy.load(); }
     int learning() const { return learnPad.load(); }
 
@@ -118,8 +121,10 @@ private:
     std::array<std::atomic<bool>, 64> activePads{};
     std::array<Event, 256> events{};
     std::atomic<unsigned> eventRead { 0 }, eventWrite { 0 };
-    std::atomic<int> learnPad { -1 }, learnedNote { -1 }, currentSample { -1 };
-    std::atomic<float> peak { 0 };
+    std::atomic<int> learnPad { -1 }, learnedNote { -1 }, currentSample { -1 }, currentSource { -1 };
+    std::atomic<float> peak { 0 }, leftPeak { 0 }, rightPeak { 0 };
+    std::array<std::atomic<float>, 4> stemPeaks{};
+    std::array<float, 4> blockStemPeaks{};
     std::array<RecordedNote, 8192> recordedNotes{};
     std::atomic<int> recordedCount { 0 };
     std::atomic<bool> recordRequested { false }, recordActive { false };
