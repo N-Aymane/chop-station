@@ -74,8 +74,8 @@ The optional local AI build uses the ONNX Runtime 1.23.2 x64 distribution at `de
 5. Record MIDI performance, stop recording and drag the MIDI handle into a compatible host.
 6. Save the FL Studio project. The instrument embeds the source audio and pad state in its plugin state so subsequent loads can restore the sample without its original path.
 7. Use **Preset** to save or load a self-contained `.chop` instrument preset.
-8. Select **Split stems** or click a stem button to start offline AI separation. After the background job, click Drums, Bass, Vocals or Other to focus that isolated audio and make its chops playable. Select **Original mix** to return to the original waveform.
-9. Select **Beat kit** to find a rhythmically active passage and automatically populate Bank A with drum hits, B with bass phrases, C with vocal snippets and D with instrumental phrases. The kit favors active sections, clear attacks, short musical lengths, and avoids overlapping or silent candidates. You can audition each pad, adjust the start marker, edit its parameters or export it. Clicking Beat kit replaces existing pad assignments, but the original source audio stays embedded. For long recordings, the stem engine analyzes a selected passage instead of the entire file.
+8. Select **Split stems** or click a stem button to start offline AI separation. After the background job, click Drums, Bass, Vocals or Other to focus that isolated audio and make its chops playable. Select **Original mix** to return to the original waveform. Stem solo, mute and level controls also affect original-mix pad playback when the full stems are available.
+9. Select **Beat kit** to find a rhythmically active passage and automatically populate Bank A with drum hits, B with bass phrases, C with vocal snippets and D with instrumental phrases. The kit favors active sections, clear attacks, short musical lengths, and avoids overlapping or silent candidates. You can audition each pad, adjust the start marker, edit its parameters or export it. Clicking Beat kit replaces existing pad assignments, but the original source audio stays embedded. All four separated stems cover the full original timeline, including when the kit uses a selected passage.
 
 ## Verification checklist
 
@@ -88,7 +88,7 @@ The optional local AI build uses the ONNX Runtime 1.23.2 x64 distribution at `de
 
 ## Scope and limitations
 
-The implementation provides the core sampler, slice analysis, editor and local four-stem engine when the model is packaged. Automatic tempo/key estimation, sample curation and granular stretch require listening and accuracy validation. The current importer rejects audio over 48 million samples per channel to bound embedded state size. Full-track stem separation supports clips up to five minutes at 44.1 kHz, with an additional bound on original sample count for state safety. Longer imports use an automatically selected rhythmic excerpt for separation. Controller mappings are templates and can be adjusted using MIDI Learn.
+The implementation provides the core sampler, slice analysis, editor and local four-stem engine when the model is packaged. Automatic tempo/key estimation, sample curation and granular stretch require listening and accuracy validation. The current importer rejects audio over 48 million samples per channel to bound embedded state size. Stem separation uses the same source-length limit and processes the entire recording in overlapping chunks. Long recordings may require substantial processing time, RAM and project storage. Controller mappings are templates and can be adjusted using MIDI Learn.
 
 The full-precision HTDemucs model runs on CPU. Processing time depends on hardware and clip length. Musical stem quality and FL Studio behavior require listening and DAW testing with representative user samples. macOS installation packages require a separate Apple build environment.
 

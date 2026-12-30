@@ -1,6 +1,7 @@
 #pragma once
 #include "SliceAnalysis.h"
 #include "StemSeparation.h"
+#include <algorithm>
 #include <atomic>
 #include <memory>
 #include <mutex>
@@ -33,6 +34,12 @@ struct State
     State() { for (int i = 0; i < 64; ++i) pads[static_cast<size_t>(i)].note = 36 + i % 16; }
     const AudioSource* audioFor(int id) const { return id == 0 ? source.get() : (id >= 1 && id <= 4 ? stems[static_cast<size_t>(id-1)].get() : nullptr); }
     const AudioSource* focusedAudio() const { return audioFor(focus); }
+    bool hasFullStems() const
+    {
+        if (!source || stemOffset != 0) return false;
+        return std::all_of(stems.begin(),stems.end(),[this](const auto& stem)
+        { return stem && stem->audio.getNumSamples()==source->audio.getNumSamples() && stem->sampleRate==source->sampleRate; });
+    }
 };
 
 class Processor final : public juce::AudioProcessor

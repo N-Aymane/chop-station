@@ -146,7 +146,7 @@ void Processor::startStemJob(const juce::File& model, bool makeKit, int requeste
     if (!previous->source || busy.load() || separating.exchange(true)) return;
     const auto generation = ++separationGeneration;
     stemProgress.store(0);
-    { std::lock_guard<std::mutex> lock(statusMutex); status = makeKit ? "Finding beat-ready samples" : "Preparing local stem model"; }
+    { std::lock_guard<std::mutex> lock(statusMutex); status = "Separating the entire recording"; }
     workers.addJob([this, previous, model, generation, makeKit, requestedFocus] {
         auto report = [this,generation](float progress) {
             if (separationGeneration.load()!=generation) return false;
@@ -159,41 +159,30 @@ void Processor::startStemJob(const juce::File& model, bool makeKit, int requeste
         };
         try
         {
-            const bool reuse = makeKit && std::all_of(previous->stems.begin(), previous->stems.end(), [](const auto& stem) { return stem != nullptr; });
-            StemSources stems;
-            int offset = reuse ? previous->stemOffset : 0;
-            if (reuse) stems = previous->stems;
-            else
-            {
-                const auto& original = *previous->source;
-                const int length = original.audio.getNumSamples();
-                const bool needsWindow = makeKit || length / original.sampleRate > 300.0 || length > 28800000;
-                if (needsWindow)
-                {
-                    const auto region = findBeatWindow(original, previous->bpm);
-                    if (region.end <= region.start) throw std::runtime_error("No usable audio passage found");
-                    AudioSource excerpt;
-                    excerpt.name = original.name; excerpt.sampleRate = original.sampleRate;
-                    excerpt.audio.setSize(original.audio.getNumChannels(), region.end - region.start);
-                    for (int ch = 0; ch < excerpt.audio.getNumChannels(); ++ch)
-                        excerpt.audio.copyFrom(ch, 0, original.audio, ch, region.start, region.end - region.start);
-                    analyse(excerpt);
-                    excerpt.bpm = previous->bpm;
-                    offset = region.start;
-                    stems = separateAudio(excerpt, model, report);
-                }
-                else stems = separateAudio(original, model, report);
-            }
+            const bool reuse = makeKit && previous->hasFullStems();
+            auto stems = reuse ? previous->stems : separateAudio(*previous->source, model, report);
             if (!stems[0] || separationGeneration.load()!=generation) return;
             std::array<std::vector<SampleRange>, 4> kit;
             int kitCount = 0;
             if (makeKit)
             {
+                { std::lock_guard<std::mutex> lock(statusMutex); if(separationGeneration.load()!=generation)return; status="Selecting beat-kit samples"; }
+                const auto region = findBeatWindow(*previous->source, previous->bpm);
+                if (region.end <= region.start) throw std::runtime_error("No usable audio passage found");
                 for (int i = 0; i < 4; ++i)
                 {
                     if (!report(0.99f)) return;
-                    kit[static_cast<size_t>(i)] = findBeatSamples(*stems[static_cast<size_t>(i)], i + 1, previous->bpm, previous->snap);
-                    kitCount += static_cast<int>(kit[static_cast<size_t>(i)].size());
+                    const auto& stem = *stems[static_cast<size_t>(i)];
+                    AudioSource excerpt;
+                    excerpt.sampleRate=stem.sampleRate;
+                    excerpt.audio.setSize(stem.audio.getNumChannels(),region.end-region.start);
+                    for(int ch=0;ch<excerpt.audio.getNumChannels();++ch)
+                        excerpt.audio.copyFrom(ch,0,stem.audio,ch,region.start,region.end-region.start);
+                    analyse(excerpt);
+                    auto& ranges=kit[static_cast<size_t>(i)];
+                    ranges=findBeatSamples(excerpt,i+1,previous->bpm,previous->snap);
+                    for(auto& range:ranges){range.start+=region.start;range.end+=region.start;}
+                    kitCount += static_cast<int>(ranges.size());
                 }
             }
             {
@@ -201,7 +190,7 @@ void Processor::startStemJob(const juce::File& model, bool makeKit, int requeste
                 if (separationGeneration.load()!=generation || current->source!=previous->source) return;
                 auto next=std::make_shared<State>(*current);
                 const int oldOffset = next->stemOffset;
-                next->stems=std::move(stems); next->stemOffset = offset; ++next->sourceGeneration;
+                next->stems=std::move(stems); next->stemOffset = 0; ++next->sourceGeneration;
                 if (makeKit)
                 {
                     next->mode = ChopMode::beatKit; next->count = 64; next->bank = 0; next->focus = 1;
@@ -224,8 +213,9 @@ void Processor::startStemJob(const juce::File& model, bool makeKit, int requeste
                         if (pad.source > 0)
                         {
                             const int length = next->audioFor(pad.source)->audio.getNumSamples();
-                            pad.start = juce::jlimit(0, length, pad.start + oldOffset - offset);
-                            pad.end = juce::jlimit(pad.start, length, pad.end + oldOffset - offset);
+                            if (pad.end<=pad.start) continue;
+                            pad.start = juce::jlimit(0, length, pad.start + oldOffset);
+                            pad.end = juce::jlimit(pad.start, length, pad.end + oldOffset);
                         }
                     if (next->mode != ChopMode::beatKit)
                     {
@@ -236,14 +226,15 @@ void Processor::startStemJob(const juce::File& model, bool makeKit, int requeste
                             const int length = next->focusedAudio()->audio.getNumSamples();
                             for (auto& pad : next->pads)
                                 if (pad.source == 0 && pad.end > pad.start)
-                                { pad.start = juce::jlimit(0, length, pad.start - offset); pad.end = juce::jlimit(pad.start, length, pad.end - offset); pad.source = next->focus; }
+                                { pad.start = juce::jlimit(0, length, pad.start); pad.end = juce::jlimit(pad.start, length, pad.end); pad.source = next->focus; }
                         }
                     }
+                    else { next->focus=juce::jlimit(1,4,requestedFocus);next->bank=next->focus-1; }
                 }
                 publish(std::move(next));
             }
             stemProgress.store(1);
-            finish(makeKit ? "Beat kit ready - " + juce::String(kitCount) + " samples" : "Four stems ready");
+            finish(makeKit ? "Beat kit ready - " + juce::String(kitCount) + " samples" : "Four full-length stems ready");
         }
         catch (const std::exception& error) { finish("Stem separation failed: " + juce::String(error.what())); }
     });
@@ -347,18 +338,24 @@ void Processor::stopVoice(int note, int pad)
 }
 void Processor::render(const State& state, juce::AudioBuffer<float>& output, int start, int count)
 {
+    const bool solo = std::any_of(state.stemSolo.begin(),state.stemSolo.end(),[](bool value){return value;});
+    std::array<float,4> mixerGains{};
+    bool mixerChanged = solo;
+    for (size_t i=0;i<mixerGains.size();++i)
+    {
+        mixerGains[i]=state.stemMute[i]||(solo&&!state.stemSolo[i])?0.0f:state.stemVolume[i];
+        mixerChanged=mixerChanged||mixerGains[i]!=1.0f;
+    }
+    const bool canRemix=mixerChanged&&state.hasFullStems();
     for (auto& v : voices)
     {
         if (!v.source) continue;
         const auto& p = v.settings;
-        const bool solo = std::any_of(state.stemSolo.begin(),state.stemSolo.end(),[](bool value){return value;});
         float stemGain=1;
         if(p.source>0 && p.source<=4)
-        {
-            const auto index=static_cast<size_t>(p.source-1);
-            stemGain=state.stemMute[index] || (solo && !state.stemSolo[index]) ? 0.0f : state.stemVolume[index];
-        }
-        else if(solo) stemGain=0;
+            stemGain=mixerGains[static_cast<size_t>(p.source-1)];
+        else if(solo&&!canRemix) stemGain=0;
+        const bool remixOriginal=p.source==0&&canRemix;
         const auto& audio = v.source->audio;
         const double attackSamples = std::max(1.0, p.attack * sampleRate), releaseSamples = std::max(1.0, p.release * sampleRate);
         const double naturalDuration = (p.end - p.start) * sampleRate / v.source->sampleRate;
@@ -367,8 +364,15 @@ void Processor::render(const State& state, juce::AudioBuffer<float>& output, int
             position = juce::jlimit(static_cast<double>(p.start), static_cast<double>(p.end - 1), position);
             const int index = static_cast<int>(position), next = std::min(index + 1, p.end - 1);
             const float fraction = static_cast<float>(position - index);
-            const int ch = std::min(channel, audio.getNumChannels() - 1);
-            return audio.getSample(ch, index) * (1 - fraction) + audio.getSample(ch, next) * fraction;
+            auto interpolate=[&](const juce::AudioBuffer<float>& buffer){
+                const int ch=std::min(channel,buffer.getNumChannels()-1);
+                return buffer.getSample(ch,index)*(1-fraction)+buffer.getSample(ch,next)*fraction;
+            };
+            if(!remixOriginal)return interpolate(audio);
+            float mixed=0;
+            for(size_t stem=0;stem<mixerGains.size();++stem)
+                if(mixerGains[stem]!=0.0f)mixed+=mixerGains[stem]*interpolate(state.stems[stem]->audio);
+            return mixed;
         };
         const float panL = std::sqrt(0.5f * (1 - p.pan)), panR = std::sqrt(0.5f * (1 + p.pan));
         const double velocityCutoff = p.cutoff * (0.25 + 0.75 * v.velocity);
@@ -539,6 +543,13 @@ void Processor::getStateInformation(juce::MemoryBlock& destination)
 {
     const auto s = snapshot();
     juce::MemoryOutputStream out(destination, false);
+    size_t serializedBytes=16384;
+    auto addAudioBytes=[&serializedBytes](const std::shared_ptr<const AudioSource>& audio){
+        if(audio)serializedBytes+=static_cast<size_t>(audio->audio.getNumChannels())*static_cast<size_t>(audio->audio.getNumSamples())*sizeof(float);
+    };
+    addAudioBytes(s->source);
+    for(const auto& stem:s->stems)addAudioBytes(stem);
+    out.preallocate(serializedBytes);
     out.writeInt(0x43535431); out.writeInt(4); out.writeInt(s->bank); out.writeInt(s->count); out.writeDouble(s->bpm);
     out.writeFloat(s->sensitivity); out.writeBool(s->snap); out.writeBool(s->fullLevel); out.writeBool(s->sync); out.writeInt(static_cast<int>(s->mode));
     out.writeBool(s->monoPads);

@@ -144,6 +144,19 @@ int main(int argc, char** argv)
     chop::Processor reopenedExcerpt;reopenedExcerpt.setStateInformation(excerptBytes.getData(),static_cast<int>(excerptBytes.getSize()));
     const auto excerpt=reopenedExcerpt.snapshot();
     ok &= check(excerpt->source&&excerpt->stems[0]&&excerpt->stemOffset==200&&excerpt->stems[0]->audio.getNumSamples()==1000&&excerpt->mode==chop::ChopMode::beatKit&&excerpt->pads[0].source==1,"Embedded excerpt and beat kit restore with original audio");
+    auto mixerProcessor=std::make_unique<chop::Processor>();
+    mixerProcessor->setStateInformation(saved.getData(),static_cast<int>(saved.getSize()));
+    mixerProcessor->update([](chop::State& s){
+        for(auto& stem:s.stems)stem=std::make_shared<chop::AudioSource>(*s.source);
+        s.stemMute.fill(true);s.bank=0;s.focus=0;
+        s.pads[0].source=0;s.pads[0].start=0;s.pads[0].end=s.source->audio.getNumSamples();
+    });
+    mixerProcessor->prepareToPlay(44100,512);
+    mixerProcessor->triggerPad(0,true);mixerProcessor->processBlock(audio,midi);
+    ok &= check(audio.getMagnitude(0,audio.getNumSamples())<0.00001f,"Muting all stems silences original mix pads");
+    mixerProcessor->update([](chop::State& s){s.stemMute[0]=false;s.stemSolo[0]=true;});
+    mixerProcessor->prepareToPlay(44100,512);mixerProcessor->triggerPad(0,true);mixerProcessor->processBlock(audio,midi);
+    ok &= check(audio.getMagnitude(0,audio.getNumSamples())>0.001f,"Soloed full-length stem plays through original mix pad");
     if(aiTest)
     {
         const double started=juce::Time::getMillisecondCounterHiRes();
@@ -215,7 +228,7 @@ int main(int argc, char** argv)
         for(int i=0;i<6000&&kitProcessor.isSeparating();++i)juce::Thread::sleep(100);
         auto kit=kitProcessor.snapshot();
         std::cout<<kitProcessor.statusText()<<'\n';
-        ok &= check(kit->mode==chop::ChopMode::beatKit&&kit->stems[0]&&kit->stemOffset>=0,"AI beat kit created from a source passage");
+        ok &= check(kit->mode==chop::ChopMode::beatKit&&kit->hasFullStems(),"AI beat kit created while retaining full-length stems");
         if(kit->stems[0])
         {
             std::array<int,4> counts{};
@@ -227,7 +240,7 @@ int main(int argc, char** argv)
                     valid=valid&&p.source==bank+1&&p.start>=0&&p.end<=kit->stems[static_cast<size_t>(bank)]->audio.getNumSamples();
                     if(p.end>p.start)++counts[static_cast<size_t>(bank)];
                 }
-            std::cout<<"Beat kit pads:"; for(int n:counts)std::cout<<' '<<n; std::cout<<"; excerpt offset "<<kit->stemOffset<<" frames; excerpt length "<<kit->stems[0]->audio.getNumSamples()<<" frames\n";
+            std::cout<<"Beat kit pads:"; for(int n:counts)std::cout<<' '<<n; std::cout<<"; full stem length "<<kit->stems[0]->audio.getNumSamples()<<" frames\n";
             ok &= check(valid&&std::accumulate(counts.begin(),counts.end(),0)>0,"Curated banks contain valid isolated samples");
             for(int bank=0;bank<4;++bank)
             {
@@ -241,6 +254,41 @@ int main(int argc, char** argv)
                 for(int block=0;block<24;++block){kitProcessor.processBlock(rendered,note);note.clear();peak=std::max(peak,rendered.getMagnitude(0,512));}
                 ok &= check(peak>0.00001f,"Beat kit pad produces audible isolated audio");
             }
+        }
+    }
+    if(argc==3 && juce::String(argv[1])=="--full-stems")
+    {
+        constexpr int rate=22050, seconds=310, length=rate*seconds;
+        chop::AudioSource longAudio;
+        longAudio.sampleRate=rate;longAudio.audio.setSize(1,length);longAudio.audio.clear();
+        for(int start:{rate,length-rate*2})
+            for(int i=0;i<rate;++i)longAudio.audio.setSample(0,start+i,0.3f*std::sin(2.0f*juce::MathConstants<float>::pi*220.0f*i/rate));
+        chop::analyse(longAudio);
+        const auto model=juce::File(juce::String::fromUTF8(argv[2]));
+        const auto stems=chop::separateAudio(longAudio,model,[](float){return true;});
+        bool aligned=true;float firstPeak=0,lastPeak=0;
+        for(const auto& stem:stems)
+        {
+            aligned=aligned&&stem&&stem->audio.getNumSamples()==length&&stem->sampleRate==rate&&stem->audio.getNumChannels()==2;
+            if(stem){firstPeak=std::max(firstPeak,stem->audio.getMagnitude(rate,rate));lastPeak=std::max(lastPeak,stem->audio.getMagnitude(length-rate*2,rate));}
+        }
+        ok &= check(aligned,"Over-five-minute 22.05 kHz audio produces four full-length, aligned stereo stems");
+        ok &= check(firstPeak>0.001f&&lastPeak>0.001f,"Stem audio is present near both start and end of long source");
+        if(aligned)
+        {
+            auto longProcessor=std::make_unique<chop::Processor>();
+            auto source=std::make_shared<chop::AudioSource>(std::move(longAudio));
+            longProcessor->update([&](chop::State& s){s.source=source;s.stems=stems;});
+            for(int id=1;id<=4;++id)
+            {
+                longProcessor->focusSource(id);
+                const auto focused=longProcessor->snapshot();
+                ok &= check(focused->hasFullStems()&&focused->focusedAudio()->audio.getNumSamples()==length&&focused->pads[15].end==length,"Stem button uses the entire original timeline");
+            }
+            longProcessor->generateBeatKit(model);
+            for(int i=0;i<1000&&longProcessor->isSeparating();++i)juce::Thread::sleep(10);
+            const auto kit=longProcessor->snapshot();
+            ok &= check(kit->mode==chop::ChopMode::beatKit&&kit->hasFullStems(),"Beat kit reuses full-length stems without replacing their timeline");
         }
     }
     if (argc == 2)

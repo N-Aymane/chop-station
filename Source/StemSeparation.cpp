@@ -1,6 +1,7 @@
 #include "StemSeparation.h"
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <mutex>
 #include <stdexcept>
 #if CHOP_HAS_ONNX
@@ -64,25 +65,90 @@ void initialiseRuntime(const juce::File& model)
     initialised = true;
 }
 
-juce::AudioBuffer<float> resample(const juce::AudioBuffer<float>& source, double sourceRate, double destinationRate, int length)
+// Sequential resampling keeps the interpolator history between model chunks.
+class ModelInput
 {
-    juce::AudioBuffer<float> output(2, length);
-    if (std::abs(sourceRate-destinationRate) < 0.01 && source.getNumSamples() == length)
+public:
+    explicit ModelInput(const AudioSource& audio) : source(audio.audio), ratio(audio.sampleRate / 44100.0)
     {
-        for (int c=0;c<2;++c) output.copyFrom(c,0,source,std::min(c,source.getNumChannels()-1),0,length);
-        return output;
+        if (ratio == 1.0) return;
+        const int delay = static_cast<int>(std::ceil(juce::WindowedSincInterpolator::getBaseLatency() / ratio));
+        std::vector<float> discarded(static_cast<size_t>(delay));
+        for (int channel = 0; channel < 2; ++channel) readResampled(channel, discarded.data(), delay);
     }
-    const double ratio = sourceRate / destinationRate;
-    const int delay = static_cast<int>(std::ceil(juce::WindowedSincInterpolator::getBaseLatency() / ratio));
-    std::vector<float> temporary(static_cast<size_t>(length + delay));
-    for (int channel=0;channel<2;++channel)
+    void read(int channel, float* destination, int count)
     {
-        juce::WindowedSincInterpolator interpolator;
-        interpolator.process(ratio,source.getReadPointer(std::min(channel,source.getNumChannels()-1)),temporary.data(),length+delay,source.getNumSamples(),0);
-        output.copyFrom(channel,0,temporary.data()+delay,length);
+        if (count <= 0) return;
+        if (ratio == 1.0)
+        {
+            const int available = std::min(count, source.getNumSamples() - consumed[static_cast<size_t>(channel)]);
+            std::copy_n(source.getReadPointer(std::min(channel,source.getNumChannels()-1),consumed[static_cast<size_t>(channel)]),available,destination);
+            std::fill(destination+available,destination+count,0.0f);
+            consumed[static_cast<size_t>(channel)] += available;
+        }
+        else readResampled(channel, destination, count);
     }
-    return output;
-}
+private:
+    void readResampled(int channel, float* destination, int count)
+    {
+        auto& position = consumed[static_cast<size_t>(channel)];
+        const int available = source.getNumSamples() - position;
+        const float zero = 0.0f;
+        const auto* input = available>0 ? source.getReadPointer(std::min(channel, source.getNumChannels()-1)) + position : &zero;
+        const int used = interpolators[static_cast<size_t>(channel)].process(ratio,input,destination,count,std::max(1,available),0);
+        position += std::min(available,used);
+    }
+    const juce::AudioBuffer<float>& source;
+    double ratio;
+    std::array<int,2> consumed{};
+    std::array<juce::WindowedSincInterpolator,2> interpolators;
+};
+
+// Feed finalized, overlap-added blocks to each destination stem without retaining
+// a second full-length copy at the model sample rate.
+class StemWriter
+{
+public:
+    void initialise(float* destination, int frames, double rate)
+    {
+        output = destination; length = frames; ratio = 44100.0 / rate;
+        delay = ratio == 1.0 ? 0 : static_cast<int>(std::ceil(juce::WindowedSincInterpolator::getBaseLatency() / ratio));
+    }
+    void append(const float* samples, int count, bool final)
+    {
+        if (ratio == 1.0)
+        {
+            const int toWrite = std::min(count, length - written);
+            std::copy_n(samples,toWrite,output+written);
+            written += toWrite;
+            return;
+        }
+        pending.insert(pending.end(), samples, samples + count);
+        const int available = static_cast<int>(pending.size());
+        // Leave a few input samples for the next block so only the final block
+        // can feed zeroes beyond the end of the source.
+        const int safeCount = std::max(0, static_cast<int>(std::floor((available - 2.0) / ratio)));
+        const int needed = length - written + delay;
+        const int toProduce = final ? needed : std::min(needed, safeCount);
+        if (toProduce <= 0) return;
+        converted.resize(static_cast<size_t>(toProduce));
+        const float zero = 0.0f;
+        const int used = interpolator.process(ratio,available>0?pending.data():&zero,converted.data(),toProduce,std::max(1,available),0);
+        const int discard = std::min(delay,toProduce);
+        delay -= discard;
+        const int toWrite = std::min(length-written,toProduce-discard);
+        std::copy_n(converted.data()+discard,toWrite,output+written);
+        written += toWrite;
+        pending.erase(pending.begin(), pending.begin()+std::min(available,used));
+    }
+    bool complete() const { return written == length; }
+private:
+    float* output = nullptr;
+    double ratio = 1.0;
+    int length = 0, written = 0, delay = 0;
+    juce::WindowedSincInterpolator interpolator;
+    std::vector<float> pending, converted;
+};
 #endif
 }
 
@@ -110,8 +176,10 @@ StemSources separateAudio(const AudioSource& source, const juce::File& model, co
     constexpr int segment = 343980, overlap = segment / 4, stride = segment - overlap;
     constexpr double rate = 44100.0;
     const int originalLength = source.audio.getNumSamples();
+    if (originalLength < 2 || originalLength > 48000000 || source.sampleRate < 8000.0 || source.sampleRate > 384000.0)
+        throw std::runtime_error("Audio exceeds the sampler's supported length or sample rate");
     const auto total = static_cast<int>(std::ceil(originalLength * rate / source.sampleRate));
-    if (total < 2 || total > 13230000 || originalLength > 28800000) throw std::runtime_error("Separate clips of up to five minutes at a time");
+    if (total < 2) throw std::runtime_error("Audio is too short to separate");
     if (!progress(0.01f)) return {};
     initialiseRuntime(model);
     Ort::Env environment(ORT_LOGGING_LEVEL_WARNING, "ChopStation");
@@ -125,10 +193,26 @@ StemSources separateAudio(const AudioSource& source, const juce::File& model, co
     Ort::Session session(environment, model.getFullPathName().toRawUTF8(), options);
 #endif
     if (!progress(0.06f)) return {};
-    auto inputAudio = resample(source.audio, source.sampleRate, rate, total);
-    std::array<juce::AudioBuffer<float>,4> accumulators;
-    for (auto& buffer : accumulators) { buffer.setSize(2,total); buffer.clear(); }
-    std::vector<float> weights(static_cast<size_t>(total),0.0f), input(static_cast<size_t>(2*segment),0.0f);
+    ModelInput inputReader(source);
+    std::vector<float> input(static_cast<size_t>(2*segment),0.0f);
+    constexpr const char* names[]={"Drums","Bass","Other","Vocals"};
+    std::array<std::shared_ptr<AudioSource>,4> audio;
+    std::array<StemWriter,8> writers;
+    std::array<std::vector<float>,8> tails;
+    std::vector<float> block(static_cast<size_t>(segment));
+    for (int stem = 0; stem < 4; ++stem)
+    {
+        auto& output = audio[static_cast<size_t>(stem)];
+        output = std::make_shared<AudioSource>();
+        output->name = names[stem]; output->sampleRate = source.sampleRate;
+        output->audio.setSize(2,originalLength);
+        for (int channel=0;channel<2;++channel)
+        {
+            const auto index = static_cast<size_t>(stem*2+channel);
+            writers[index].initialise(output->audio.getWritePointer(channel),originalLength,source.sampleRate);
+            tails[index].resize(static_cast<size_t>(overlap));
+        }
+    }
     const std::array<int64_t,3> shape{1,2,segment};
     auto memory = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator,OrtMemTypeDefault);
     const char* inputNames[] = {"mix"}; const char* outputNames[] = {"stems"};
@@ -137,38 +221,55 @@ StemSources separateAudio(const AudioSource& source, const juce::File& model, co
     {
         if (!progress(0.06f+0.86f*static_cast<float>(chunk)/chunks)) return {};
         const int start=chunk*stride, count=std::min(segment,total-start);
-        std::fill(input.begin(),input.end(),0.0f);
-        for (int channel=0;channel<2;++channel) std::copy_n(inputAudio.getReadPointer(channel,start),count,input.data()+channel*segment);
-        auto tensor=Ort::Value::CreateTensor<float>(memory,input.data(),input.size(),shape.data(),shape.size());
-        auto result=session.Run(Ort::RunOptions{nullptr},inputNames,&tensor,1,outputNames,1);
-        if (result.empty() || !result[0].IsTensor()) throw std::runtime_error("Unexpected stem model output");
-        const auto resultShape=result[0].GetTensorTypeAndShapeInfo().GetShape();
-        if (resultShape!=std::vector<int64_t>{1,4,2,segment}) throw std::runtime_error("The selected model is not a supported four-stem HTDemucs export");
-        const float* data=result[0].GetTensorData<float>();
-        for (int i=0;i<count;++i)
+        const int retained = chunk > 0 ? overlap : 0;
+        for (int channel=0;channel<2;++channel)
         {
-            float weight=1.0f;
-            if (chunk>0 && i<overlap) weight=static_cast<float>(i+1)/overlap;
-            if (chunk+1<chunks && i>=segment-overlap) weight=static_cast<float>(segment-i)/overlap;
-            weights[static_cast<size_t>(start+i)]+=weight;
-            for (int stem=0;stem<4;++stem)
-                for (int channel=0;channel<2;++channel)
-                    accumulators[static_cast<size_t>(stem)].addSample(channel,start+i,data[(stem*2+channel)*segment+i]*weight);
+            auto* samples = input.data()+channel*segment;
+            if (retained) std::memmove(samples,samples+stride,static_cast<size_t>(overlap)*sizeof(float));
+            inputReader.read(channel,samples+retained,count-retained);
+            std::fill(samples+count,samples+segment,0.0f);
+        }
+        const bool silent = std::all_of(input.begin(),input.end(),[](float sample){return sample==0.0f;});
+        std::vector<Ort::Value> result;
+        const float* data = nullptr;
+        if (!silent)
+        {
+            auto tensor=Ort::Value::CreateTensor<float>(memory,input.data(),input.size(),shape.data(),shape.size());
+            result=session.Run(Ort::RunOptions{nullptr},inputNames,&tensor,1,outputNames,1);
+            if (result.empty() || !result[0].IsTensor()) throw std::runtime_error("Unexpected stem model output");
+            const auto resultShape=result[0].GetTensorTypeAndShapeInfo().GetShape();
+            if (resultShape!=std::vector<int64_t>{1,4,2,segment}) throw std::runtime_error("The selected model is not a supported four-stem HTDemucs export");
+            data=result[0].GetTensorData<float>();
+        }
+        const bool final = chunk+1==chunks;
+        const int finalized = final ? count : stride;
+        for (size_t channel=0;channel<writers.size();++channel)
+        {
+            const auto* samples = data ? data+channel*segment : nullptr;
+            if (samples) std::copy_n(samples,finalized,block.data());
+            else std::fill_n(block.data(),finalized,0.0f);
+            if (retained)
+                for (int i=0;i<overlap;++i)
+                    block[static_cast<size_t>(i)] = (tails[channel][static_cast<size_t>(i)] * static_cast<float>(overlap-i) + block[static_cast<size_t>(i)] * static_cast<float>(i+1)) / static_cast<float>(overlap+1);
+            writers[channel].append(block.data(),finalized,final);
+            if (!final)
+            {
+                if (samples) std::copy_n(samples+stride,overlap,tails[channel].data());
+                else std::fill(tails[channel].begin(),tails[channel].end(),0.0f);
+            }
         }
     }
     if (!progress(0.93f)) return {};
     StemSources outputs;
-    constexpr const char* names[]={"Drums","Bass","Vocals","Other"};
     constexpr int order[]={0,1,3,2};
     for (int stem=0;stem<4;++stem)
     {
-        auto& buffer=accumulators[static_cast<size_t>(order[stem])];
-        for (int c=0;c<2;++c) for(int i=0;i<total;++i) buffer.setSample(c,i,buffer.getSample(c,i)/std::max(weights[static_cast<size_t>(i)],0.000001f));
-        auto audio=std::make_shared<AudioSource>();
-        audio->name=names[stem]; audio->sampleRate=source.sampleRate;
-        audio->audio=resample(buffer,rate,source.sampleRate,originalLength);
-        analyse(*audio); audio->bpm=source.bpm; audio->downbeat=source.downbeat;
-        outputs[static_cast<size_t>(stem)]=audio;
+        const int index=order[stem];
+        if (!writers[static_cast<size_t>(index*2)].complete() || !writers[static_cast<size_t>(index*2+1)].complete())
+            throw std::runtime_error("Stem resampling did not produce the full source length");
+        auto& result = audio[static_cast<size_t>(index)];
+        analyse(*result); result->bpm=source.bpm; result->downbeat=source.downbeat;
+        outputs[static_cast<size_t>(stem)]=result;
         if(!progress(0.94f+0.015f*(stem+1)))return {};
     }
     return outputs;

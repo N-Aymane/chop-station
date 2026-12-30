@@ -75,7 +75,7 @@ Editor::Editor(Processor& p) : AudioProcessorEditor(p), processor(p)
         for(auto* button:{&f,&solo,&mute})addAndMakeVisible(*button);
         volume.setRange(0,1.5,0.01);volume.setTextBoxStyle(juce::Slider::NoTextBox,true,0,0);volume.setColour(juce::Slider::trackColourId,colour);addAndMakeVisible(volume);
         f.setTooltip("Focus and play this stem. If separation has not run, start the offline AI model.");
-        f.onClick=[this,i]{const int id=static_cast<int>(i+1);if(processor.snapshot()->audioFor(id))processor.focusSource(id);else processor.separateStems(defaultStemModel(),id);};
+        f.onClick=[this,i]{const int id=static_cast<int>(i+1);const auto state=processor.snapshot();if(state->hasFullStems()||(!modelAvailable&&state->audioFor(id)))processor.focusSource(id);else processor.separateStems(defaultStemModel(),id);};
         solo.onClick=[this,i]{processor.update([i](State& s){s.stemSolo[i]=!s.stemSolo[i];});};
         mute.onClick=[this,i]{processor.update([i](State& s){s.stemMute[i]=!s.stemMute[i];});};
         volume.onValueChange=[this,i]{processor.update([this,i](State& s){s.stemVolume[i]=static_cast<float>(stemLevel[i].getValue());});};
@@ -166,7 +166,7 @@ void Editor::timerCallback()
     if (timerTicks++ % 60 == 0) modelAvailable = stemEngineAvailable();
     split.setEnabled(s->source!=nullptr && !processor.importing() && (modelAvailable || processor.isSeparating()));
     split.setButtonText(processor.isSeparating()?"Cancel "+juce::String(static_cast<int>(processor.separationProgress()*100))+"%":"Split stems");
-    const bool stemsReady = std::all_of(s->stems.begin(),s->stems.end(),[](const auto& stem){return stem!=nullptr;});
+    const bool stemsReady = s->hasFullStems();
     beatKit.setEnabled(s->source && !processor.importing() && !processor.isSeparating() && (modelAvailable || stemsReady));
     toggle(beatKit,s->mode==ChopMode::beatKit);
     toggle(monoPads,s->monoPads);

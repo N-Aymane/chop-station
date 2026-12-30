@@ -25,6 +25,8 @@
 | v0.3.0 VST3 | Pluginval strictness level 5 passed |
 | v0.3.1 Mono pads | Mouse and MIDI triggers cut the previous pad with a 2 ms fade; polyphonic mode allows overlap; enabling mono retains the most recent pad; project state restores the setting |
 | v0.3.1 UI and VST3 | Controls fit at minimum, default and maximum sizes; the native Mono pads toggle was verified with loaded audio; pluginval strictness level 5 passed |
+| v0.3.2 full-length stems | A 310-second, 22.05 kHz synthetic test with audio at the beginning and end produced four full-length aligned stereo stems. All four stem buttons covered the original timeline and Beat kit kept those full-length stems. |
+| v0.3.2 audio and mixer | The standard 30-second, 44.1 kHz AI test passed in 41.2 seconds with finite aligned outputs and embedded state restore. Muting all stems silenced original-mix pads, and soloing a full-length stem produced isolated audio through those pads. Core tests and pluginval strictness level 5 passed. |
 
 ## Run the core tests
 
