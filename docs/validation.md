@@ -23,6 +23,8 @@
 | v0.3.0 stem controls | Direct Drums click starts separation on long audio; all four stem buttons switch the waveform and pad source; kit mode switches to the associated bank |
 | v0.3.0 playback and state | MIDI audio rendering passed for each curated stem bank; original audio, embedded excerpt, excerpt offset and kit mode restored successfully |
 | v0.3.0 VST3 | Pluginval strictness level 5 passed |
+| v0.3.1 Mono pads | Mouse and MIDI triggers cut the previous pad with a 2 ms fade; polyphonic mode allows overlap; enabling mono retains the most recent pad; project state restores the setting |
+| v0.3.1 UI and VST3 | Controls fit at minimum, default and maximum sizes; the native Mono pads toggle was verified with loaded audio; pluginval strictness level 5 passed |
 
 ## Run the core tests
 

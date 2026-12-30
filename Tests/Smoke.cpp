@@ -93,6 +93,36 @@ int main(int argc, char** argv)
     restored.setStateInformation(saved.getData(), static_cast<int>(saved.getSize()));
     const auto reopened = restored.snapshot();
     ok &= check(reopened->source != nullptr && reopened->source->audio.getNumSamples() == fixtureLength && reopened->pads[0].end == edited->pads[0].end, "Embedded source and markers restore after original is removed");
+    auto monoOwner=std::make_unique<chop::Processor>();
+    auto& monoProcessor=*monoOwner;
+    monoProcessor.setStateInformation(saved.getData(),static_cast<int>(saved.getSize()));
+    monoProcessor.update([](chop::State& s){
+        s.bank=0;
+        for(int i=0;i<2;++i)
+        {
+            auto& p=s.pads[static_cast<size_t>(i)];p.start=0;p.end=s.source->audio.getNumSamples();
+            p.pan=i==0?-1.f:1.f;p.release=0.5f;p.choke=0;p.gate=false;
+        }
+    });
+    monoProcessor.prepareToPlay(44100,512);
+    juce::AudioBuffer<float> monoAudio(2,512);juce::MidiBuffer monoMidi;
+    monoProcessor.triggerPad(0,true);monoProcessor.triggerPad(1,true);
+    monoProcessor.processBlock(monoAudio,monoMidi);
+    ok &= check(monoProcessor.padActive(0)&&monoProcessor.padActive(1),"Polyphonic mode allows overlapping pads");
+    monoProcessor.update([](chop::State& s){s.monoPads=true;});
+    monoProcessor.processBlock(monoAudio,monoMidi);
+    ok &= check(!monoProcessor.padActive(0)&&monoProcessor.padActive(1),"Enabling Mono pads retains the most recent pad");
+    monoProcessor.prepareToPlay(44100,512);
+    juce::AudioBuffer<float> shortBlock(2,128);
+    monoProcessor.triggerPad(0,true);monoProcessor.processBlock(shortBlock,monoMidi);
+    monoMidi.addEvent(juce::MidiMessage::noteOn(1,37,static_cast<juce::uint8>(127)),0);
+    monoProcessor.processBlock(monoAudio,monoMidi);monoMidi.clear();
+    ok &= check(!monoProcessor.padActive(0)&&monoProcessor.padActive(1)&&monoAudio.getMagnitude(0,128,384)<0.00001f&&monoAudio.getMagnitude(1,512)>0.001f,"Mono MIDI trigger chokes previous pad with short fade");
+    monoProcessor.triggerPad(0,true);monoProcessor.processBlock(monoAudio,monoMidi);
+    ok &= check(monoProcessor.padActive(0)&&!monoProcessor.padActive(1),"Mono mouse trigger chokes previous pad");
+    juce::MemoryBlock monoBytes;monoProcessor.getStateInformation(monoBytes);
+    auto monoRestored=std::make_unique<chop::Processor>();monoRestored->setStateInformation(monoBytes.getData(),static_cast<int>(monoBytes.getSize()));
+    ok &= check(monoRestored->snapshot()->monoPads,"Mono pads setting restores from project state");
     const auto drumSamples = chop::findBeatSamples(*reopened->source,1,120.0,true);
     ok &= check(!drumSamples.empty() && std::all_of(drumSamples.begin(),drumSamples.end(),[&](const auto& r){return r.start>=0&&r.end<=fixtureLength&&r.end>r.start;}),"Beat kit finds valid transient samples");
     chop::AudioSource silent;

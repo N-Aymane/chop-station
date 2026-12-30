@@ -28,7 +28,7 @@ struct State
     int bank = 0, count = 16;
     double bpm = 120;
     float sensitivity = 0.5f;
-    bool snap = true, fullLevel = false, sync = false;
+    bool snap = true, fullLevel = false, sync = false, monoPads = false;
     ChopMode mode = ChopMode::smart;
     State() { for (int i = 0; i < 64; ++i) pads[static_cast<size_t>(i)].note = 36 + i % 16; }
     const AudioSource* audioFor(int id) const { return id == 0 ? source.get() : (id >= 1 && id <= 4 ? stems[static_cast<size_t>(id-1)].get() : nullptr); }
@@ -97,7 +97,8 @@ private:
         int pad = -1, note = -1;
         double position = 0, step = 1, elapsed = 0, duration = 0;
         float velocity = 1, releaseGain = 1, envelope = 0, filterL = 0, filterR = 0, bandL = 0, bandR = 0;
-        bool releasing = false;
+        bool releasing = false, monoChoked = false;
+        uint64_t triggerOrder = 0;
     };
     struct Event { int pad; bool down; };
     struct RecordedNote { int note = 0, velocity = 0; double seconds = 0; };
@@ -136,6 +137,7 @@ private:
     std::atomic<double> recordedTempo { 120.0 };
     double sampleRate = 44100, hostTempo = 120;
     uint64_t playingGeneration = 0;
+    uint64_t nextTriggerOrder = 0;
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(Processor)
 };
 }

@@ -323,11 +323,17 @@ void Processor::startVoice(const State& s, int pad, int note, float velocity)
     const auto& p = s.pads[static_cast<size_t>(pad)];
     const auto* source = s.audioFor(p.source);
     if (!source || p.end <= p.start || p.end > source->audio.getNumSamples()) return;
-    for (auto& v : voices) if (v.source && p.choke != 0 && p.choke == v.settings.choke) v.releasing = true;
+    for (auto& v : voices)
+    {
+        if (!v.source) continue;
+        if (s.monoPads) { v.releasing = true; v.monoChoked = true; }
+        else if (p.choke != 0 && p.choke == v.settings.choke) v.releasing = true;
+    }
     auto* voice = &voices.front();
     for (auto& v : voices) { if (!v.source) { voice = &v; break; } if (v.elapsed > voice->elapsed) voice = &v; }
     *voice = {};
     voice->source = source; voice->settings = p; voice->pad = pad; voice->note = note;
+    voice->triggerOrder = ++nextTriggerOrder;
     voice->velocity = s.fullLevel ? 1.0f : velocity;
     voice->position = p.reverse ? p.end - 1 : p.start;
     voice->step = source->sampleRate / sampleRate * std::pow(2.0, (p.pitch + p.fine * 0.01) / 12.0);
@@ -376,7 +382,11 @@ void Processor::render(const State& state, juce::AudioBuffer<float>& output, int
         {
             if ((!stretching && (v.position < p.start || v.position >= p.end)) || (stretching && v.elapsed >= v.duration) || v.releaseGain <= 0)
             { v.source = nullptr; break; }
-            if (v.releasing) v.releaseGain -= static_cast<float>(1.0 / releaseSamples);
+            if (v.releasing)
+            {
+                const double fadeSamples = v.monoChoked ? std::max(1.0, sampleRate * 0.002) : releaseSamples;
+                v.releaseGain -= static_cast<float>(1.0 / fadeSamples);
+            }
             const double remaining = stretching ? v.duration - v.elapsed : (p.reverse ? v.position - p.start + 1 : p.end - v.position) / v.step;
             const float env = static_cast<float>(std::min({1.0, (v.elapsed + 1) / attackSamples, remaining / releaseSamples})) * std::max(0.0f, v.releaseGain);
             auto sample = [&](int ch) {
@@ -431,6 +441,14 @@ void Processor::processBlock(juce::AudioBuffer<float>& audio, juce::MidiBuffer& 
     }
     if (!s || audio.getNumChannels() < 2) { hazard.store(nullptr); return; }
     if (playingGeneration != s->sourceGeneration) { voices = {}; playingGeneration = s->sourceGeneration; }
+    if (s->monoPads)
+    {
+        Voice* latest = nullptr;
+        for (auto& v : voices)
+            if (v.source && !v.monoChoked && (!latest || v.triggerOrder > latest->triggerOrder)) latest = &v;
+        for (auto& v : voices)
+            if (v.source && &v != latest) { v.releasing = true; v.monoChoked = true; }
+    }
     if (auto* playhead = getPlayHead()) if (auto position = playhead->getPosition()) if (auto bpm = position->getBpm()) hostTempo = juce::jlimit(30.0, 300.0, *bpm);
     if (recordRequested.load() && !recordActive.load()) { recordedCount.store(0); recordClock = 0; recordedTempo.store(hostTempo); recordActive.store(true); }
     else if (!recordRequested.load()) recordActive.store(false);
@@ -459,7 +477,7 @@ void Processor::processBlock(juce::AudioBuffer<float>& audio, juce::MidiBuffer& 
     for (auto& active : activePads) active.store(false);
     currentSample.store(-1);
     currentSource.store(-1);
-    for (auto& v : voices) if (v.source) { activePads[static_cast<size_t>(v.pad)].store(true); currentSample.store(static_cast<int>(v.position)); currentSource.store(v.settings.source); }
+    for (auto& v : voices) if (v.source && !v.monoChoked) { activePads[static_cast<size_t>(v.pad)].store(true); currentSample.store(static_cast<int>(v.position)); currentSource.store(v.settings.source); }
     float l = 0.0f, r = 0.0f;
     for (int channel = 0; channel + 1 < audio.getNumChannels(); channel += 2)
     {
@@ -521,8 +539,9 @@ void Processor::getStateInformation(juce::MemoryBlock& destination)
 {
     const auto s = snapshot();
     juce::MemoryOutputStream out(destination, false);
-    out.writeInt(0x43535431); out.writeInt(3); out.writeInt(s->bank); out.writeInt(s->count); out.writeDouble(s->bpm);
+    out.writeInt(0x43535431); out.writeInt(4); out.writeInt(s->bank); out.writeInt(s->count); out.writeDouble(s->bpm);
     out.writeFloat(s->sensitivity); out.writeBool(s->snap); out.writeBool(s->fullLevel); out.writeBool(s->sync); out.writeInt(static_cast<int>(s->mode));
+    out.writeBool(s->monoPads);
     for (const auto& p : s->pads)
     {
         for (int x : {p.start,p.end,p.note,p.choke,p.output,p.filter,p.source}) out.writeInt(x);
@@ -553,10 +572,11 @@ void Processor::setStateInformation(const void* data, int size)
     if (size < 32) return;
     juce::MemoryInputStream in(data, static_cast<size_t>(size), false);
     if (in.readInt() != 0x43535431) return;
-    const int version=in.readInt(); if(version<1 || version>3)return;
+    const int version=in.readInt(); if(version<1 || version>4)return;
     auto s = std::make_shared<State>();
     s->bank = juce::jlimit(0,3,in.readInt()); s->count = juce::jlimit(1,64,in.readInt()); s->bpm = juce::jlimit(30.0,300.0,in.readDouble());
     s->sensitivity = juce::jlimit(0.0f,1.0f,in.readFloat()); s->snap = in.readBool(); s->fullLevel = in.readBool(); s->sync = in.readBool(); s->mode = static_cast<ChopMode>(juce::jlimit(0,version>=3?3:2,in.readInt()));
+    if (version >= 4) { if (in.getNumBytesRemaining() < 1) return; s->monoPads = in.readBool(); }
     if (!std::isfinite(s->bpm) || !std::isfinite(s->sensitivity)) return;
     for (auto& p : s->pads)
     {

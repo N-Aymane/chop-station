@@ -26,6 +26,7 @@ The [v0.1.0 VST3 ZIP](https://github.com/N-Aymane/chop-station/releases/download
 - Graphite studio interface with tactile pads, precision rotary controls, a dedicated waveform toolbar, colored stem meters and responsive layouts.
 - WAV and MP3 import, waveform zoom, tempo/key estimates, and smart, equal-grid or manual slicing.
 - Four banks of 16 pads, MIDI Learn, velocity and full-level modes, and 32 preallocated stereo voices.
+- Mono pads toggle for sample-chopping performances where a new pad cuts off previous pads with a short click-prevention fade.
 - Per-pad playback mode, choke group, pitch, granular stretch, filter, drive, envelope, volume, pan and output routing.
 - Offline four-stem separation with a locally packaged full-precision HTDemucs model.
 - Beat kit mode selects a rhythmically active passage and proposes up to 64 usable one-shots and phrases across dedicated drum, bass, vocal and instrumental banks.

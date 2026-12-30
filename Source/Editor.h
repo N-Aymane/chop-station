@@ -41,6 +41,7 @@ private:
     juce::TextButton smart {"Smart chop"}, grid {"Grid chop"}, manual {"Manual"}, snap {"Zero snap"}, rechop {"Re-chop"}, beatKit {"Beat kit"}, zoomOut {"-"}, zoomIn {"+"};
     juce::TextButton reverse {"Reverse"}, gate {"Gate"}, exportAudio {"Export WAV"}, record {"Record MIDI"}, exportMidi {"Drag MIDI"};
     std::array<juce::TextButton,4> banks;
+    juce::TextButton monoPads {"Mono pads"};
     juce::ComboBox gridCount, filter, choke, routing, controller;
     juce::Slider bpm, sensitivity, scroll;
     struct Knob { juce::Slider slider; juce::Label label; };

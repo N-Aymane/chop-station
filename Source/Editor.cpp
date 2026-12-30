@@ -52,6 +52,9 @@ Editor::Editor(Processor& p) : AudioProcessorEditor(p), processor(p)
     for(auto* button:{&half,&twice,&zoomOut,&zoomIn}) button->getProperties().set("studioNumeric",true);
     split.setTooltip("Separate into four stems using the local AI model");
     beatKit.setTooltip("Find a rhythmic passage, separate it with AI, and replace the four banks with beat-ready drum, bass, vocal and instrumental samples");
+    monoPads.setTooltip("When enabled, triggering a pad cuts off the previously playing pads with a short click-prevention fade");
+    addAndMakeVisible(monoPads);
+    monoPads.onClick=[this]{processor.update([](State& s){s.monoPads=!s.monoPads;});};
     exportMidi.setTooltip("Stop recording, then drag the MIDI performance to the DAW");
     exportAudio.setTooltip("Export the selected WAV slice");
     for (auto* c : {&open,&half,&twice,&sync,&level,&learn,&smart,&grid,&manual,&snap,&rechop,&beatKit,&zoomOut,&zoomIn,&reverse,&gate,&exportAudio,&record,&exportMidi,&preset,&split,&original}) addAndMakeVisible(*c);
@@ -166,6 +169,7 @@ void Editor::timerCallback()
     const bool stemsReady = std::all_of(s->stems.begin(),s->stems.end(),[](const auto& stem){return stem!=nullptr;});
     beatKit.setEnabled(s->source && !processor.importing() && !processor.isSeparating() && (modelAvailable || stemsReady));
     toggle(beatKit,s->mode==ChopMode::beatKit);
+    toggle(monoPads,s->monoPads);
     toggle(original,s->focus==0);
     for(size_t i=0;i<4;++i)
     {
@@ -248,6 +252,7 @@ void Editor::layoutControls()
     auto bankRow = juce::Rectangle<int>(padArea.getX()+12,padArea.getY()+36,220,28);
     bankArea=bankRow.expanded(2);
     for(int i=0;i<4;++i) { banks[static_cast<size_t>(i)].setBounds(bankRow.removeFromLeft(49));bankRow.removeFromLeft(3); }
+    monoPads.setBounds(bankArea.getRight()+10,padArea.getY()+36,100,28);
     auto padContent = padArea.reduced(12,11);
     padContent.removeFromTop(60);
     const int padGap=7;

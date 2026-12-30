@@ -47,7 +47,7 @@ The CPU ONNX inference path runs the fixed-length HTDemucs graph at 44.1 kHz in 
 
 ## Host state and portability
 
-State format version 3 serializes pad parameters, embedded original audio, generated full-track stems or an excerpt and its offset, source assignment, stem focus and mixer settings. The reader also accepts versions 1 and 2. The state format is used by the host and by `.chop` preset files. Large samples increase project size, so the importer and separation engine enforce sample-count limits.
+State format version 4 serializes pad parameters, the global Mono pads setting, embedded original audio, generated full-track stems or an excerpt and its offset, source assignment, stem focus and mixer settings. The reader also accepts versions 1 through 3. The state format is used by the host and by `.chop` preset files. Large samples increase project size, so the importer and separation engine enforce sample-count limits.
 
 The Beat kit worker ranks an approximately 64-beat passage by signal activity and transient density, separates that passage with HTDemucs, then uses energy envelopes, onset timing, low/mid/high drum spectral balance, and phrase length to rank non-overlapping samples within each stem. It assigns separate banks for the four stems and rejects quiet candidates. These are deterministic musical heuristics applied to the AI model outputs.
 
