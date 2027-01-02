@@ -76,6 +76,14 @@ The model output RMS levels were 0.02469 for vocals, 0.01496 for other, 0.000405
 
 [View the 52-second video on the v0.1.0 release](https://github.com/N-Aymane/chop-station/releases/download/v0.1.0/Chop-Station-AI-Test-1921.mp4). It presents the original recording, real separation progress, isolated audio and sampler output with actual JUCE editor captures.
 
+## Stability and performance cycle (2027-01-01, development)
+
+The optimized Windows Release VST3, standalone and test executable rebuilt successfully. CTest passed both suites, including 210 render cases covering five sample rates, seven block sizes, mono/stereo source material, main/auxiliary/fallback routing, MIDI timing, gate, silence and finite output. Additional checks cover v1–4 state compatibility, malformed audio/state and worker recovery, invalid stem input and queue overflow. Pluginval strictness 5 passed. The synthetic MP3 import, 30-second HTDemucs test (41.528 s) and 310-second full-stem test (76.34 s wall time) passed on the final optimized build.
+
+The offline 36-scenario callback benchmark used an Intel Core i5-11400H with 12 logical processors. The worst measured deadline ratio (96 kHz, 512 frames, 32 voices, drive/stretch) fell from 123.8% to 90.3% and 91.4% in two optimized runs. Neither optimized run had a deadline-exceeding scenario. Timing is from an offline harness and depends on scheduling. Actual DAW scheduling, allocation instrumentation and maximum-size memory stress are still pending.
+
+Detailed results, scope, commands, limitations, independent review and comparison are recorded in the [consolidated engineering report](../reports/audits/stability-cycle-engineering-report.md) and [machine-readable results](../reports/testing/stability-cycle/final-results.json).
+
 ## Outstanding host and quality checks
 
 - FL Studio plugin scanning, piano-roll playback, mixer-bus routing, MIDI/WAV drag-out and FLP recall.

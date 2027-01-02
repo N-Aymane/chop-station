@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(ChopStation VERSION 0.3.2 LANGUAGES C CXX)
+project(ChopStation VERSION 0.3.3 LANGUAGES C CXX)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
@@ -79,4 +79,6 @@ if(BUILD_TESTING)
     target_compile_definitions(ChopStationSmoke PRIVATE $<TARGET_PROPERTY:ChopStation,COMPILE_DEFINITIONS>)
     target_link_libraries(ChopStationSmoke PRIVATE ChopStation)
     add_test(NAME ChopStationSmoke COMMAND ChopStationSmoke)
+    add_test(NAME ChopStationRegressionMatrix COMMAND ChopStationSmoke --matrix)
+    set_tests_properties(ChopStationSmoke ChopStationRegressionMatrix PROPERTIES LABELS "fast")
 endif()

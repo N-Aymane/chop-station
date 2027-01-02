@@ -3,9 +3,26 @@
 #include "Mp3Import.h"
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 
 namespace chop
 {
+namespace
+{
+constexpr float maxSafeAudioMagnitude = 1.0e12f;
+bool validAudioSample(float sample)
+{
+    // Analysis accumulates powers in floats. Leave headroom even for very long files.
+    // Ordinary floating-point audio (including overs above unity) is untouched.
+    return std::isfinite(sample) && std::abs(sample) <= maxSafeAudioMagnitude;
+}
+bool validSourceFormat(double sampleRate, int channels, int frames)
+{
+    return std::isfinite(sampleRate) && sampleRate >= 8000.0 && sampleRate <= 384000.0
+        && channels >= 1 && channels <= 2 && frames >= 2 && frames <= Processor::maxAudioFrames;
+}
+}
+
 Processor::Processor() : AudioProcessor(BusesProperties().withOutput("Master", juce::AudioChannelSet::stereo(), true)
     .withOutput("Out 3-4", juce::AudioChannelSet::stereo(), false).withOutput("Out 5-6", juce::AudioChannelSet::stereo(), false)
     .withOutput("Out 7-8", juce::AudioChannelSet::stereo(), false).withOutput("Out 9-10", juce::AudioChannelSet::stereo(), false)
@@ -35,7 +52,8 @@ bool Processor::isBusesLayoutSupported(const BusesLayout& layout) const
 std::shared_ptr<const State> Processor::snapshot() const { std::lock_guard<std::mutex> lock(stateMutex); return current; }
 void Processor::publish(std::shared_ptr<State> next)
 {
-    retired.push_back(std::move(current));
+    // Preserve the current snapshot if growing the retirement list fails.
+    retired.push_back(current);
     current = std::move(next);
     realtime.store(current.get(), std::memory_order_seq_cst);
     const auto* inUse = hazard.load(std::memory_order_seq_cst);
@@ -91,48 +109,83 @@ void Processor::focusSource(int source)
 }
 void Processor::importFile(const juce::File& file)
 {
-    const auto generation = ++importGeneration;
-    cancelSeparation();
-    busy.store(true);
-    { std::lock_guard<std::mutex> lock(statusMutex); status = "Analysing " + file.getFileName(); }
-    workers.addJob([this, file, generation] {
-        auto setStatus = [this, generation](juce::String message) {
+    uint64_t generation;
+    {
+        std::lock_guard<std::mutex> stateLock(stateMutex);
+        std::lock_guard<std::mutex> statusLock(statusMutex);
+        generation = ++importGeneration;
+        invalidateSeparation();
+        busy.store(true);
+    }
+    auto finishImport = [this, generation](const char* message, const juce::String& detail = {}) {
+        std::lock_guard<std::mutex> lock(statusMutex);
+        if (generation != importGeneration.load()) return;
+        busy.store(false);
+        try { status = message + detail; }
+        catch (...) { /* Busy is already cleared, even under memory pressure. */ }
+    };
+    try
+    {
+        {
             std::lock_guard<std::mutex> lock(statusMutex);
             if (generation != importGeneration.load()) return;
-            status = std::move(message); busy.store(false);
-        };
-        auto source = std::make_shared<AudioSource>();
-        source->name = file.getFileName();
-        constexpr int maxFrames = 48000000;
-        if (file.hasFileExtension("mp3"))
-        {
-            const auto error = decodeMp3(file, *source, maxFrames);
-            if (error.isNotEmpty()) { setStatus(error); return; }
+            status = "Analysing " + file.getFileName();
         }
-        else
-        {
-            juce::AudioFormatManager formats;
-            formats.registerBasicFormats();
-            std::unique_ptr<juce::AudioFormatReader> reader(formats.createReaderFor(file));
-            if (!reader || reader->lengthInSamples <= 1 || reader->lengthInSamples > maxFrames || reader->sampleRate <= 0)
-            { setStatus("Unsupported or oversized audio file"); return; }
-            source->sampleRate = reader->sampleRate;
-            source->audio.setSize(static_cast<int>(std::min(2u, reader->numChannels)), static_cast<int>(reader->lengthInSamples));
-            if (!reader->read(&source->audio, 0, source->audio.getNumSamples(), 0, true, true)) { setStatus("Audio decoding failed"); return; }
-        }
-        analyse(*source);
-        {
-            std::lock_guard<std::mutex> lock(stateMutex);
-            if (generation != importGeneration.load()) return;
-            auto next = std::make_shared<State>(*current);
-            next->source = source; next->stems = {}; next->focus = 0; next->stemOffset = 0; next->stemMute = {}; next->stemSolo = {}; next->stemVolume = {1,1,1,1}; ++next->sourceGeneration;
-            next->bpm = source->bpm; next->mode = ChopMode::smart; next->count = 16; next->bank = 0;
-            assignSlices(*next); publish(std::move(next));
-        }
-        setStatus("Ready - " + source->name);
-    });
+        workers.addJob([this, file, generation, finishImport] {
+            try
+            {
+                if (generation != importGeneration.load()) return;
+                auto source = std::make_shared<AudioSource>();
+                source->name = file.getFileName();
+                if (file.hasFileExtension("mp3"))
+                {
+                    const auto error = decodeMp3(file, *source, maxAudioFrames);
+                    if (error.isNotEmpty()) { finishImport("Import failed: ", error); return; }
+                }
+                else
+                {
+                    juce::AudioFormatManager formats;
+                    formats.registerBasicFormats();
+                    std::unique_ptr<juce::AudioFormatReader> reader(formats.createReaderFor(file));
+                    if (!reader || reader->lengthInSamples < 2 || reader->lengthInSamples > maxAudioFrames
+                        || !validSourceFormat(reader->sampleRate, static_cast<int>(std::min(2u, reader->numChannels)),
+                                              static_cast<int>(reader->lengthInSamples)))
+                    { finishImport("Import failed: unsupported or oversized audio file"); return; }
+                    source->sampleRate = reader->sampleRate;
+                    source->audio.setSize(static_cast<int>(std::min(2u, reader->numChannels)), static_cast<int>(reader->lengthInSamples));
+                    if (!reader->read(&source->audio, 0, source->audio.getNumSamples(), 0, true, true))
+                    { finishImport("Import failed: audio decoding failed"); return; }
+                }
+                if (!validSourceFormat(source->sampleRate, source->audio.getNumChannels(), source->audio.getNumSamples()))
+                { finishImport("Import failed: unsupported audio format"); return; }
+                for (int ch = 0; ch < source->audio.getNumChannels(); ++ch)
+                    if (!std::all_of(source->audio.getReadPointer(ch), source->audio.getReadPointer(ch) + source->audio.getNumSamples(), validAudioSample))
+                    { finishImport("Import failed: invalid audio samples"); return; }
+                analyse(*source);
+                {
+                    std::lock_guard<std::mutex> lock(stateMutex);
+                    if (generation != importGeneration.load()) return;
+                    auto next = std::make_shared<State>(*current);
+                    next->source = source; next->stems = {}; next->focus = 0; next->stemOffset = 0; next->stemMute = {}; next->stemSolo = {}; next->stemVolume = {1,1,1,1}; ++next->sourceGeneration;
+                    next->bpm = source->bpm; next->mode = ChopMode::smart; next->count = 16; next->bank = 0;
+                    assignSlices(*next); publish(std::move(next));
+                }
+                finishImport("Ready - ", source->name);
+            }
+            catch (const std::bad_alloc&) { finishImport("Import failed: insufficient memory"); }
+            catch (...) { finishImport("Import failed: unexpected decoding or analysis error"); }
+        });
+    }
+    catch (const std::bad_alloc&) { finishImport("Import failed: insufficient memory"); }
+    catch (...) { finishImport("Import failed: could not start background job"); }
 }
 void Processor::cancelSeparation()
+{
+    std::lock_guard<std::mutex> stateLock(stateMutex);
+    std::lock_guard<std::mutex> statusLock(statusMutex);
+    invalidateSeparation();
+}
+void Processor::invalidateSeparation()
 {
     ++separationGeneration;
     separating.store(false);
@@ -142,26 +195,45 @@ void Processor::separateStems(const juce::File& model, int requestedFocus) { sta
 void Processor::generateBeatKit(const juce::File& model) { startStemJob(model, true); }
 void Processor::startStemJob(const juce::File& model, bool makeKit, int requestedFocus)
 {
-    auto previous = snapshot();
-    if (!previous->source || busy.load() || separating.exchange(true)) return;
-    const auto generation = ++separationGeneration;
-    stemProgress.store(0);
-    { std::lock_guard<std::mutex> lock(statusMutex); status = "Separating the entire recording"; }
-    workers.addJob([this, previous, model, generation, makeKit, requestedFocus] {
+    std::shared_ptr<const State> previous;
+    uint64_t generation;
+    {
+        std::lock_guard<std::mutex> stateLock(stateMutex);
+        std::lock_guard<std::mutex> statusLock(statusMutex);
+        if (!current->source || busy.load() || separating.load()) return;
+        previous = current;
+        generation = ++separationGeneration;
+        separating.store(true);
+        stemProgress.store(0);
+    }
+    auto finish = [this,generation](const char* message, const juce::String& detail = {}, bool completed = false) {
+        std::lock_guard<std::mutex> lock(statusMutex);
+        if (separationGeneration.load()!=generation) return;
+        separating.store(false);
+        if (completed) stemProgress.store(1);
+        try { status = message + detail; } catch (...) {}
+    };
+    try
+    {
+        {
+            std::lock_guard<std::mutex> lock(statusMutex);
+            if (separationGeneration.load()!=generation) return;
+            status = "Separating the entire recording";
+        }
+        workers.addJob([this, previous, model, generation, makeKit, requestedFocus, finish] {
         auto report = [this,generation](float progress) {
+            std::lock_guard<std::mutex> lock(statusMutex);
             if (separationGeneration.load()!=generation) return false;
             stemProgress.store(progress); return true;
         };
-        auto finish = [this,generation](juce::String message) {
-            std::lock_guard<std::mutex> lock(statusMutex);
-            if (separationGeneration.load()!=generation) return;
-            status=std::move(message); separating.store(false);
-        };
         try
         {
+            if (separationGeneration.load()!=generation) return;
             const bool reuse = makeKit && previous->hasFullStems();
             auto stems = reuse ? previous->stems : separateAudio(*previous->source, model, report);
-            if (!stems[0] || separationGeneration.load()!=generation) return;
+            if (separationGeneration.load()!=generation) return;
+            if (!std::all_of(stems.begin(), stems.end(), [](const auto& stem){ return static_cast<bool>(stem); }))
+            { finish("Stem separation failed: incomplete result"); return; }
             std::array<std::vector<SampleRange>, 4> kit;
             int kitCount = 0;
             if (makeKit)
@@ -187,7 +259,8 @@ void Processor::startStemJob(const juce::File& model, bool makeKit, int requeste
             }
             {
                 std::lock_guard<std::mutex> lock(stateMutex);
-                if (separationGeneration.load()!=generation || current->source!=previous->source) return;
+                if (separationGeneration.load()!=generation) return;
+                if (current->source!=previous->source) { finish("Stem separation cancelled: source changed"); return; }
                 auto next=std::make_shared<State>(*current);
                 const int oldOffset = next->stemOffset;
                 next->stems=std::move(stems); next->stemOffset = 0; ++next->sourceGeneration;
@@ -233,11 +306,20 @@ void Processor::startStemJob(const juce::File& model, bool makeKit, int requeste
                 }
                 publish(std::move(next));
             }
-            stemProgress.store(1);
-            finish(makeKit ? "Beat kit ready - " + juce::String(kitCount) + " samples" : "Four full-length stems ready");
+            if (makeKit) finish("Beat kit ready - ", juce::String(kitCount) + " samples", true);
+            else finish("Four full-length stems ready", {}, true);
         }
-        catch (const std::exception& error) { finish("Stem separation failed: " + juce::String(error.what())); }
-    });
+        catch (const std::bad_alloc&) { finish("Stem separation failed: insufficient memory"); }
+        catch (const std::exception& error)
+        {
+            try { finish("Stem separation failed: ", juce::String(error.what())); }
+            catch (...) { finish("Stem separation failed: unexpected error"); }
+        }
+        catch (...) { finish("Stem separation failed: unexpected error"); }
+        });
+    }
+    catch (const std::bad_alloc&) { finish("Stem separation failed: insufficient memory"); }
+    catch (...) { finish("Stem separation failed: could not start background job"); }
 }
 juce::String Processor::statusText() const { std::lock_guard<std::mutex> lock(statusMutex); return status; }
 void Processor::moveBoundary(int padIndex, int sample)
@@ -297,8 +379,13 @@ void Processor::removeBoundary(int pad)
 }
 void Processor::triggerPad(int pad, bool down)
 {
+    if (pad < 0 || pad >= 64) return;
     const auto write = eventWrite.load(std::memory_order_relaxed);
-    if (write - eventRead.load(std::memory_order_acquire) >= events.size()) return;
+    if (write - eventRead.load(std::memory_order_acquire) >= events.size())
+    {
+        if (!down) pendingUiReleases[static_cast<size_t>(pad)].store(write + 1, std::memory_order_release);
+        return;
+    }
     events[write % events.size()] = {pad, down}; eventWrite.store(write + 1, std::memory_order_release);
 }
 void Processor::applyMidiLearn()
@@ -338,6 +425,7 @@ void Processor::stopVoice(int note, int pad)
 }
 void Processor::render(const State& state, juce::AudioBuffer<float>& output, int start, int count)
 {
+    if (count <= 0) return;
     const bool solo = std::any_of(state.stemSolo.begin(),state.stemSolo.end(),[](bool value){return value;});
     std::array<float,4> mixerGains{};
     bool mixerChanged = solo;
@@ -360,6 +448,11 @@ void Processor::render(const State& state, juce::AudioBuffer<float>& output, int
         const double attackSamples = std::max(1.0, p.attack * sampleRate), releaseSamples = std::max(1.0, p.release * sampleRate);
         const double naturalDuration = (p.end - p.start) * sampleRate / v.source->sampleRate;
         const bool stretching = std::abs(v.duration / naturalDuration - 1.0) > 0.01;
+        const double grain = 0.04 * sampleRate, hop = grain * 0.5;
+        const double stretchRatio = stretching ? static_cast<double>(p.end - p.start) / v.duration : 0.0;
+        const bool driveEnabled = p.drive > 0;
+        const float driveAmount = 1 + p.drive * 8;
+        const float driveNorm = driveEnabled ? std::tanh(driveAmount) : 1.0f;
         auto read = [&](int channel, double position) {
             position = juce::jlimit(static_cast<double>(p.start), static_cast<double>(p.end - 1), position);
             const int index = static_cast<int>(position), next = std::min(index + 1, p.end - 1);
@@ -375,10 +468,14 @@ void Processor::render(const State& state, juce::AudioBuffer<float>& output, int
             return mixed;
         };
         const float panL = std::sqrt(0.5f * (1 - p.pan)), panR = std::sqrt(0.5f * (1 + p.pan));
-        const double velocityCutoff = p.cutoff * (0.25 + 0.75 * v.velocity);
-        const float f = static_cast<float>(std::tan(juce::MathConstants<double>::pi * juce::jlimit(20.0, sampleRate * 0.45, velocityCutoff) / sampleRate));
-        const float damping = 1.0f / juce::jlimit(0.1f, 2.0f, p.resonance);
-        const float filterScale = 1.0f / (1.0f + damping * f + f * f);
+        float f = 0.0f, damping = 0.0f, filterScale = 0.0f;
+        if (p.filter != 0)
+        {
+            const double velocityCutoff = p.cutoff * (0.25 + 0.75 * v.velocity);
+            f = static_cast<float>(std::tan(juce::MathConstants<double>::pi * juce::jlimit(20.0, sampleRate * 0.45, velocityCutoff) / sampleRate));
+            damping = 1.0f / juce::jlimit(0.1f, 2.0f, p.resonance);
+            filterScale = 1.0f / (1.0f + damping * f + f * f);
+        }
         const int bus = juce::jlimit(0, getBusCount(false) - 1, p.output);
         const int target = getBus(false, bus)->isEnabled() ? getChannelIndexInProcessBlockBuffer(false, bus, 0) : 0;
         float voicePeak = 0.0f;
@@ -393,18 +490,26 @@ void Processor::render(const State& state, juce::AudioBuffer<float>& output, int
             }
             const double remaining = stretching ? v.duration - v.elapsed : (p.reverse ? v.position - p.start + 1 : p.end - v.position) / v.step;
             const float env = static_cast<float>(std::min({1.0, (v.elapsed + 1) / attackSamples, remaining / releaseSamples})) * std::max(0.0f, v.releaseGain);
-            auto sample = [&](int ch) {
-                if (!stretching) return read(ch, v.position);
-                // Overlapped short grains decouple duration from pitch.
-                const double grain = 0.04 * sampleRate, hop = grain * 0.5, phase = std::fmod(v.elapsed, hop);
+            float l, r;
+            if (stretching)
+            {
+                // Both channels use the same overlapping grain positions and window.
+                const double phase = std::fmod(v.elapsed, hop);
                 const double base = v.elapsed - phase;
-                const double ratio = static_cast<double>(p.end - p.start) / v.duration;
-                auto at = [&](double anchor, double offset) { const double pos = anchor * ratio + offset * v.step; return read(ch, p.reverse ? p.end - 1 - pos : p.start + pos); };
+                const double posA = base * stretchRatio + phase * v.step;
+                const double posB = (base - hop) * stretchRatio + (phase + hop) * v.step;
+                const double readA = p.reverse ? p.end - 1 - posA : p.start + posA;
+                const double readB = p.reverse ? p.end - 1 - posB : p.start + posB;
                 const float blend = static_cast<float>(0.5 - 0.5 * std::cos(juce::MathConstants<double>::pi * phase / hop));
-                return at(base, phase) * blend + at(base - hop, phase + hop) * (1 - blend);
-            };
-            float l = sample(0), r = sample(1);
-            if (p.drive > 0) { const float d = 1 + p.drive * 8; l = std::tanh(l * d) / std::tanh(d); r = std::tanh(r * d) / std::tanh(d); }
+                l = read(0, readA) * blend + read(0, readB) * (1 - blend);
+                r = read(1, readA) * blend + read(1, readB) * (1 - blend);
+            }
+            else
+            {
+                l = read(0, v.position);
+                r = read(1, v.position);
+            }
+            if (driveEnabled) { l = std::tanh(l * driveAmount) / driveNorm; r = std::tanh(r * driveAmount) / driveNorm; }
             if (p.filter != 0)
             {
                 auto filterSample = [&](float input, float& lowState, float& bandState) {
@@ -458,7 +563,25 @@ void Processor::processBlock(juce::AudioBuffer<float>& audio, juce::MidiBuffer& 
     else if (!recordRequested.load()) recordActive.store(false);
     auto read = eventRead.load(std::memory_order_relaxed);
     const auto write = eventWrite.load(std::memory_order_acquire);
-    while (read != write) { const auto e = events[read % events.size()]; if (e.down) startVoice(*s, e.pad, -1, 1); else stopVoice(-1, e.pad); if (e.pad >= 0 && e.pad < 64) recordNote(s->pads[static_cast<size_t>(e.pad)].note,e.down?127:0,0); ++read; }
+    auto reconcileRelease = [&](int pad) {
+        auto& pending = pendingUiReleases[static_cast<size_t>(pad)];
+        auto release = pending.load(std::memory_order_acquire);
+        if (release != 0 && release - 1 <= read
+            && pending.compare_exchange_strong(release, 0, std::memory_order_acq_rel))
+        {
+            stopVoice(-1, pad);
+            recordNote(s->pads[static_cast<size_t>(pad)].note, 0, 0);
+        }
+    };
+    while (read != write)
+    {
+        const auto e = events[read % events.size()];
+        reconcileRelease(e.pad);
+        if (e.down) startVoice(*s, e.pad, -1, 1); else stopVoice(-1, e.pad);
+        recordNote(s->pads[static_cast<size_t>(e.pad)].note,e.down?127:0,0);
+        ++read;
+    }
+    for (int pad = 0; pad < 64; ++pad) reconcileRelease(pad);
     eventRead.store(read, std::memory_order_release);
     int cursor = 0;
     for (const auto metadata : midi)
@@ -541,119 +664,217 @@ juce::File Processor::exportPad(int pad) const
 }
 void Processor::getStateInformation(juce::MemoryBlock& destination)
 {
-    const auto s = snapshot();
-    juce::MemoryOutputStream out(destination, false);
-    size_t serializedBytes=16384;
-    auto addAudioBytes=[&serializedBytes](const std::shared_ptr<const AudioSource>& audio){
-        if(audio)serializedBytes+=static_cast<size_t>(audio->audio.getNumChannels())*static_cast<size_t>(audio->audio.getNumSamples())*sizeof(float);
-    };
-    addAudioBytes(s->source);
-    for(const auto& stem:s->stems)addAudioBytes(stem);
-    out.preallocate(serializedBytes);
-    out.writeInt(0x43535431); out.writeInt(4); out.writeInt(s->bank); out.writeInt(s->count); out.writeDouble(s->bpm);
-    out.writeFloat(s->sensitivity); out.writeBool(s->snap); out.writeBool(s->fullLevel); out.writeBool(s->sync); out.writeInt(static_cast<int>(s->mode));
-    out.writeBool(s->monoPads);
-    for (const auto& p : s->pads)
+    destination.reset();
+    try
     {
-        for (int x : {p.start,p.end,p.note,p.choke,p.output,p.filter,p.source}) out.writeInt(x);
-        for (float x : {p.pitch,p.fine,p.stretch,p.gain,p.pan,p.drive,p.cutoff,p.resonance,p.attack,p.release}) out.writeFloat(x);
-        out.writeBool(p.reverse); out.writeBool(p.gate);
+        const auto s = snapshot();
+        // Exact allocation avoids a large reallocation/shrink and lets a failed
+        // write leave the caller with empty (rather than partially valid) data.
+        size_t serializedBytes = 36 + s->pads.size() * 70 + 8 + s->stems.size() * 6;
+        auto addAudioBytes = [&serializedBytes](const std::shared_ptr<const AudioSource>& audio)
+        {
+            ++serializedBytes;
+            if (audio)
+                serializedBytes += 26 + audio->name.getNumBytesAsUTF8() + audio->key.getNumBytesAsUTF8()
+                    + 4 + static_cast<size_t>(audio->audio.getNumChannels()) * static_cast<size_t>(audio->audio.getNumSamples()) * sizeof(float);
+        };
+        addAudioBytes(s->source);
+        for (const auto& stem : s->stems) addAudioBytes(stem);
+        if (serializedBytes > static_cast<size_t>(maxSerializedStateBytes)) return;
+        destination.setSize(serializedBytes);
+        juce::MemoryOutputStream out(destination.getData(), destination.getSize());
+        out.writeInt(0x43535431); out.writeInt(4); out.writeInt(s->bank); out.writeInt(s->count); out.writeDouble(s->bpm);
+        out.writeFloat(s->sensitivity); out.writeBool(s->snap); out.writeBool(s->fullLevel); out.writeBool(s->sync); out.writeInt(static_cast<int>(s->mode));
+        out.writeBool(s->monoPads);
+        for (const auto& p : s->pads)
+        {
+            for (int x : {p.start,p.end,p.note,p.choke,p.output,p.filter,p.source}) out.writeInt(x);
+            for (float x : {p.pitch,p.fine,p.stretch,p.gain,p.pan,p.drive,p.cutoff,p.resonance,p.attack,p.release}) out.writeFloat(x);
+            out.writeBool(p.reverse); out.writeBool(p.gate);
+        }
+        auto writeAudio = [&out](const std::shared_ptr<const AudioSource>& source)
+        {
+            out.writeBool(static_cast<bool>(source));
+            if (!source) return;
+            const auto& a = *source;
+            out.writeString(a.name); out.writeDouble(a.sampleRate); out.writeDouble(a.bpm); out.writeInt(a.downbeat); out.writeString(a.key);
+            out.writeInt(a.audio.getNumChannels()); out.writeInt(a.audio.getNumSamples());
+            for (int ch = 0; ch < a.audio.getNumChannels(); ++ch) out.write(a.audio.getReadPointer(ch), static_cast<size_t>(a.audio.getNumSamples()) * sizeof(float));
+        };
+        writeAudio(s->source);
+        out.writeInt(s->focus);
+        out.writeInt(s->stemOffset);
+        for (int i = 0; i < 4; ++i)
+        {
+            const auto index = static_cast<size_t>(i);
+            out.writeFloat(s->stemVolume[index]); out.writeBool(s->stemMute[index]); out.writeBool(s->stemSolo[index]);
+            writeAudio(s->stems[index]);
+        }
+        if (out.getDataSize() != serializedBytes) destination.reset();
     }
-    auto writeAudio=[&out](const std::shared_ptr<const AudioSource>& source)
-    {
-        out.writeBool(static_cast<bool>(source));
-        if (!source) return;
-        const auto& a = *source;
-        out.writeString(a.name); out.writeDouble(a.sampleRate); out.writeDouble(a.bpm); out.writeInt(a.downbeat); out.writeString(a.key);
-        out.writeInt(a.audio.getNumChannels()); out.writeInt(a.audio.getNumSamples());
-        for (int ch = 0; ch < a.audio.getNumChannels(); ++ch) out.write(a.audio.getReadPointer(ch), static_cast<size_t>(a.audio.getNumSamples()) * sizeof(float));
-    };
-    writeAudio(s->source);
-    out.writeInt(s->focus);
-    out.writeInt(s->stemOffset);
-    for (int i=0;i<4;++i)
-    {
-        const auto index=static_cast<size_t>(i);
-        out.writeFloat(s->stemVolume[index]);out.writeBool(s->stemMute[index]);out.writeBool(s->stemSolo[index]);
-        writeAudio(s->stems[index]);
-    }
+    catch (...) { destination.reset(); }
 }
 void Processor::setStateInformation(const void* data, int size)
 {
-    if (size < 32) return;
-    juce::MemoryInputStream in(data, static_cast<size_t>(size), false);
-    if (in.readInt() != 0x43535431) return;
-    const int version=in.readInt(); if(version<1 || version>4)return;
-    auto s = std::make_shared<State>();
-    s->bank = juce::jlimit(0,3,in.readInt()); s->count = juce::jlimit(1,64,in.readInt()); s->bpm = juce::jlimit(30.0,300.0,in.readDouble());
-    s->sensitivity = juce::jlimit(0.0f,1.0f,in.readFloat()); s->snap = in.readBool(); s->fullLevel = in.readBool(); s->sync = in.readBool(); s->mode = static_cast<ChopMode>(juce::jlimit(0,version>=3?3:2,in.readInt()));
-    if (version >= 4) { if (in.getNumBytesRemaining() < 1) return; s->monoPads = in.readBool(); }
-    if (!std::isfinite(s->bpm) || !std::isfinite(s->sensitivity)) return;
-    for (auto& p : s->pads)
+    restoreState(data, size);
+}
+bool Processor::restoreState(const void* data, int size)
+{
+    auto fail = [this](const char* detail)
     {
-        if (in.getNumBytesRemaining() < (version>=2?70:66)) return;
-        p.start=in.readInt(); p.end=in.readInt(); p.note=juce::jlimit(0,127,in.readInt()); p.choke=juce::jlimit(0,4,in.readInt()); p.output=in.readInt(); p.filter=juce::jlimit(0,2,in.readInt());
-        if(version>=2)p.source=juce::jlimit(0,4,in.readInt());
-        float* parameters[] = {&p.pitch,&p.fine,&p.stretch,&p.gain,&p.pan,&p.drive,&p.cutoff,&p.resonance,&p.attack,&p.release};
-        for (auto* value : parameters) { *value = in.readFloat(); if (!std::isfinite(*value)) return; }
-        p.reverse=in.readBool(); p.gate=in.readBool();
-        p.pitch=juce::jlimit(-12.f,12.f,p.pitch); p.fine=juce::jlimit(-100.f,100.f,p.fine); p.stretch=juce::jlimit(0.5f,2.f,p.stretch); p.gain=juce::jlimit(0.f,2.f,p.gain); p.pan=juce::jlimit(-1.f,1.f,p.pan); p.attack=juce::jlimit(0.002f,1.f,p.attack); p.release=juce::jlimit(0.002f,1.f,p.release);
-        p.cutoff=juce::jlimit(20.f,20000.f,p.cutoff);p.drive=juce::jlimit(0.f,1.f,p.drive);p.resonance=juce::jlimit(0.1f,2.f,p.resonance);p.output=juce::jlimit(0,7,p.output);
-    }
-    auto readAudio=[&in](std::shared_ptr<const AudioSource>& destination)
-    {
-        if(in.getNumBytesRemaining()<1)return false;
-        if(!in.readBool())return true;
-        auto a = std::make_shared<AudioSource>();
-        a->name=in.readString(); a->sampleRate=in.readDouble(); a->bpm=in.readDouble(); a->downbeat=in.readInt(); a->key=in.readString();
-        const int channels=in.readInt(), samples=in.readInt();
-        if (channels < 1 || channels > 2 || samples < 2 || samples > 48000000 || !std::isfinite(a->sampleRate) || a->sampleRate < 8000 || a->sampleRate > 384000 || in.getNumBytesRemaining() < static_cast<int64_t>(channels) * samples * 4) return false;
-        a->audio.setSize(channels,samples);
-        for (int ch=0;ch<channels;++ch) if (in.read(a->audio.getWritePointer(ch), samples*4) != samples*4) return false;
-        const auto savedBpm=a->bpm; const auto savedKey=a->key; const int savedDownbeat=a->downbeat;
-        analyse(*a); a->bpm=savedBpm; a->key=savedKey; a->downbeat=savedDownbeat;
-        destination=a;return true;
+        std::lock_guard<std::mutex> lock(statusMutex);
+        try { status = "Preset restore failed: " + juce::String(detail); } catch (...) {}
+        return false;
     };
-    if(!readAudio(s->source))return;
-    if(version>=2)
+    try
     {
-        if(in.getNumBytesRemaining()<4)return;
-        s->focus=juce::jlimit(0,4,in.readInt());
-        if (version >= 3)
+        if (!data || size < 35 || size > maxSerializedStateBytes) return fail("invalid state size");
+        juce::MemoryInputStream in(data, static_cast<size_t>(size), false);
+        if (in.readInt() != 0x43535431) return fail("unrecognized state");
+        const int version = in.readInt();
+        if (version < 1 || version > 4) return fail("unsupported state version");
+        if (in.getNumBytesRemaining() < (version >= 4 ? 28 : 27)) return fail("truncated header");
+        auto s = std::make_shared<State>();
+        s->bank = juce::jlimit(0,3,in.readInt()); s->count = juce::jlimit(1,64,in.readInt());
+        const auto bpm = in.readDouble();
+        const auto sensitivity = in.readFloat();
+        if (!std::isfinite(bpm) || !std::isfinite(sensitivity)) return fail("invalid sampler parameters");
+        s->bpm = juce::jlimit(30.0,300.0,bpm); s->sensitivity = juce::jlimit(0.0f,1.0f,sensitivity);
+        s->snap = in.readBool(); s->fullLevel = in.readBool(); s->sync = in.readBool(); s->mode = static_cast<ChopMode>(juce::jlimit(0,version>=3?3:2,in.readInt()));
+        if (version >= 4) s->monoPads = in.readBool();
+        for (auto& p : s->pads)
         {
-            if (in.getNumBytesRemaining() < 4) return;
-            s->stemOffset = in.readInt();
-            if (s->stemOffset < 0 || (s->source && s->stemOffset >= s->source->audio.getNumSamples())) return;
+            if (in.getNumBytesRemaining() < (version>=2?70:66)) return fail("truncated pad parameters");
+            p.start=in.readInt(); p.end=in.readInt(); p.note=juce::jlimit(0,127,in.readInt()); p.choke=juce::jlimit(0,4,in.readInt()); p.output=in.readInt(); p.filter=juce::jlimit(0,2,in.readInt());
+            if(version>=2)p.source=juce::jlimit(0,4,in.readInt());
+            float* parameters[] = {&p.pitch,&p.fine,&p.stretch,&p.gain,&p.pan,&p.drive,&p.cutoff,&p.resonance,&p.attack,&p.release};
+            for (auto* value : parameters) { *value = in.readFloat(); if (!std::isfinite(*value)) return fail("invalid pad parameters"); }
+            p.reverse=in.readBool(); p.gate=in.readBool();
+            p.pitch=juce::jlimit(-12.f,12.f,p.pitch); p.fine=juce::jlimit(-100.f,100.f,p.fine); p.stretch=juce::jlimit(0.5f,2.f,p.stretch); p.gain=juce::jlimit(0.f,2.f,p.gain); p.pan=juce::jlimit(-1.f,1.f,p.pan); p.attack=juce::jlimit(0.002f,1.f,p.attack); p.release=juce::jlimit(0.002f,1.f,p.release);
+            p.cutoff=juce::jlimit(20.f,20000.f,p.cutoff);p.drive=juce::jlimit(0.f,1.f,p.drive);p.resonance=juce::jlimit(0.1f,2.f,p.resonance);p.output=juce::jlimit(0,7,p.output);
         }
-        for(int stem=0;stem<4;++stem)
+
+        // Check the entire payload layout and its audio metadata before allocating
+        // any sample buffers. A truncated late stem must not allocate earlier stems.
+        struct AudioPayload
         {
-            const auto index=static_cast<size_t>(stem);
-            if(in.getNumBytesRemaining()<7)return;
-            s->stemVolume[index]=juce::jlimit(0.f,2.f,in.readFloat());
-            if(!std::isfinite(s->stemVolume[index]))return;
-            s->stemMute[index]=in.readBool();s->stemSolo[index]=in.readBool();
-            if(!readAudio(s->stems[index]))return;
-            if(s->stems[index])
+            std::shared_ptr<AudioSource> audio;
+            int channels = 0, samples = 0;
+            const char* bytes = nullptr;
+        };
+        std::array<AudioPayload, 5> payloads;
+        auto readString = [&in, data](juce::String& result)
+        {
+            constexpr int maxStringBytes = 65536;
+            const auto* start = static_cast<const char*>(data) + in.getPosition();
+            const auto bound = static_cast<size_t>(std::min<juce::int64>(maxStringBytes, in.getNumBytesRemaining()));
+            const auto* end = static_cast<const char*>(std::memchr(start, 0, bound));
+            if (!end) return false;
+            const int length = static_cast<int>(end - start);
+            if (!juce::CharPointer_UTF8::isValidString(start, length + 1)) return false;
+            result = juce::String::fromUTF8(start, length);
+            return in.setPosition(in.getPosition() + length + 1);
+        };
+        auto readAudio = [&in, &readString, data](AudioPayload& payload)
+        {
+            if (in.getNumBytesRemaining() < 1) return false;
+            if (!in.readBool()) return true;
+            auto a = std::make_shared<AudioSource>();
+            if (!readString(a->name) || in.getNumBytesRemaining() < 20) return false;
+            a->sampleRate = in.readDouble(); a->bpm = in.readDouble(); a->downbeat = in.readInt();
+            if (!readString(a->key) || in.getNumBytesRemaining() < 8) return false;
+            payload.channels = in.readInt(); payload.samples = in.readInt();
+            if (!validSourceFormat(a->sampleRate, payload.channels, payload.samples)
+                || !std::isfinite(a->bpm) || a->bpm <= 0.0 || a->bpm > 300.0
+                || a->downbeat < 0 || a->downbeat > maxAudioFrames)
+                return false;
+            const auto bytes = static_cast<juce::int64>(payload.channels) * payload.samples * static_cast<juce::int64>(sizeof(float));
+            if (in.getNumBytesRemaining() < bytes) return false;
+            payload.bytes = static_cast<const char*>(data) + in.getPosition();
+            payload.audio = std::move(a);
+            return in.setPosition(in.getPosition() + bytes);
+        };
+        if (!readAudio(payloads[0])) return fail("invalid source audio");
+        if (version >= 2)
+        {
+            if (in.getNumBytesRemaining() < 4) return fail("truncated mixer state");
+            s->focus = juce::jlimit(0,4,in.readInt());
+            if (version >= 3)
             {
-                if (!s->source || s->stems[index]->sampleRate != s->source->sampleRate) return;
-                const int stemLength = s->stems[index]->audio.getNumSamples();
-                if (version < 3 && stemLength != s->source->audio.getNumSamples()) return;
-                if (stemLength > s->source->audio.getNumSamples() - s->stemOffset) return;
-                if (index > 0 && s->stems[0] && stemLength != s->stems[0]->audio.getNumSamples()) return;
+                if (in.getNumBytesRemaining() < 4) return fail("truncated stem offset");
+                s->stemOffset = in.readInt();
+                if (s->stemOffset < 0 || (payloads[0].audio && s->stemOffset >= payloads[0].samples))
+                    return fail("invalid stem offset");
+            }
+            int stemLength = 0;
+            for (int stem = 0; stem < 4; ++stem)
+            {
+                const auto index = static_cast<size_t>(stem);
+                if (in.getNumBytesRemaining() < 7) return fail("truncated stem state");
+                const auto volume = in.readFloat();
+                if (!std::isfinite(volume)) return fail("invalid stem gain");
+                s->stemVolume[index] = juce::jlimit(0.f,2.f,volume);
+                s->stemMute[index] = in.readBool(); s->stemSolo[index] = in.readBool();
+                auto& payload = payloads[index + 1];
+                if (!readAudio(payload)) return fail("invalid stem audio");
+                if (payload.audio)
+                {
+                    if (!payloads[0].audio || payload.audio->sampleRate != payloads[0].audio->sampleRate
+                        || (version < 3 && payload.samples != payloads[0].samples)
+                        || payload.samples > payloads[0].samples - s->stemOffset
+                        || (stemLength != 0 && payload.samples != stemLength))
+                        return fail("unaligned stem audio");
+                    stemLength = payload.samples;
+                }
             }
         }
+        if (in.getNumBytesRemaining() != 0) return fail("unexpected trailing data");
+        for (const auto& payload : payloads)
+        {
+            if (!payload.audio) continue;
+            const auto sampleCount = static_cast<size_t>(payload.channels) * payload.samples;
+            for (size_t index = 0; index < sampleCount; ++index)
+            {
+                float sample;
+                // Serialized float bytes may be unaligned.
+                std::memcpy(&sample, payload.bytes + index * sizeof(float), sizeof(float));
+                if (!validAudioSample(sample)) return fail("invalid audio samples");
+            }
+        }
+        for (auto& payload : payloads)
+        {
+            if (!payload.audio) continue;
+            auto& a = *payload.audio;
+            a.audio.setSize(payload.channels,payload.samples);
+            const auto channelBytes = static_cast<size_t>(payload.samples) * sizeof(float);
+            for (int ch = 0; ch < payload.channels; ++ch)
+                std::memcpy(a.audio.getWritePointer(ch), payload.bytes + ch * channelBytes, channelBytes);
+            const auto savedBpm = a.bpm; const auto savedKey = a.key; const int savedDownbeat = a.downbeat;
+            analyse(a); a.bpm = savedBpm; a.key = savedKey; a.downbeat = savedDownbeat;
+        }
+        s->source = std::move(payloads[0].audio);
+        for (size_t i = 0; i < s->stems.size(); ++i) s->stems[i] = std::move(payloads[i + 1].audio);
+        if (!s->focusedAudio()) s->focus = 0;
+        for (auto& p : s->pads)
+        {
+            const auto* source = s->audioFor(p.source);
+            if (!source) { p.start = p.end = 0; p.source = 0; continue; }
+            const int samples = source->audio.getNumSamples();
+            p.start = juce::jlimit(0,samples,p.start); p.end = juce::jlimit(p.start,samples,p.end);
+        }
+        const juce::String restoredStatus = "Preset restored";
+        {
+            std::lock_guard<std::mutex> stateLock(stateMutex);
+            std::lock_guard<std::mutex> statusLock(statusMutex);
+            s->sourceGeneration = current->sourceGeneration + 1;
+            publish(std::move(s));
+            ++importGeneration; busy.store(false); invalidateSeparation();
+            status = restoredStatus;
+        }
+        return true;
     }
-    if(in.getNumBytesRemaining()!=0)return;
-    if(!s->focusedAudio())s->focus=0;
-    for(auto& p:s->pads)
-    {
-        const auto* source=s->audioFor(p.source);
-        if(!source){p.start=p.end=0;p.source=0;continue;}
-        const int samples=source->audio.getNumSamples();
-        p.start=juce::jlimit(0,samples,p.start);p.end=juce::jlimit(p.start,samples,p.end);
-    }
-    ++importGeneration; busy.store(false); cancelSeparation();
-    std::lock_guard<std::mutex> lock(stateMutex); s->sourceGeneration=current->sourceGeneration+1; publish(std::move(s));
+    catch (const std::bad_alloc&) { return fail("insufficient memory"); }
+    catch (...) { return fail("unexpected state or analysis error"); }
 }
 juce::AudioProcessorEditor* Processor::createEditor() { return new Editor(*this); }
 }

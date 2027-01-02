@@ -1,0 +1,3 @@
+# Product vision
+
+Make Chop Station a dependable, tactile sampler for turning audio into playable kits and phrases with offline stem isolation. Prioritize fast import-to-performance, predictable cuts, accessible controls, musical presets, low callback load, recall and distinct graphite identity. Benchmark workflows common to professional samplers (slice editing, MIDI mapping, drag-out, time stretching, recall) and stem tools (alignment, isolation, latency) using licensed reference material and measured usability. Keep the local AI workflow and integrated kit design as differentiators. Research competing products from official sources before proposing changes; preserve original design and IP. Product sound and creative direction require founder approval.

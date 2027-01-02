@@ -41,6 +41,19 @@ juce::File moduleDirectory()
 }
 
 #if CHOP_HAS_ONNX
+// Keep the same numeric safety margin as the sampler's import/state validation.
+// Ordinary samples above nominal full scale are preserved; extreme magnitudes
+// can overflow the energy calculations even when the input itself is finite.
+constexpr float maximumSampleMagnitude = 1.0e12f;
+
+void requireValidSamples(const float* samples, size_t count, const char* error)
+{
+    if (!std::all_of(samples, samples + count, [](float sample) {
+        return std::isfinite(sample) && std::abs(sample) <= maximumSampleMagnitude;
+    }))
+        throw std::runtime_error(error);
+}
+
 void initialiseRuntime(const juce::File& model)
 {
     static std::mutex mutex;
@@ -176,11 +189,20 @@ StemSources separateAudio(const AudioSource& source, const juce::File& model, co
     constexpr int segment = 343980, overlap = segment / 4, stride = segment - overlap;
     constexpr double rate = 44100.0;
     const int originalLength = source.audio.getNumSamples();
-    if (originalLength < 2 || originalLength > 48000000 || source.sampleRate < 8000.0 || source.sampleRate > 384000.0)
+    if (originalLength < 2 || originalLength > 48000000 || source.audio.getNumChannels() < 1
+        || !std::isfinite(source.sampleRate) || source.sampleRate < 8000.0 || source.sampleRate > 384000.0)
         throw std::runtime_error("Audio exceeds the sampler's supported length or sample rate");
+    if (!std::isfinite(source.bpm)) throw std::runtime_error("Audio has an invalid tempo");
     const auto total = static_cast<int>(std::ceil(originalLength * rate / source.sampleRate));
     if (total < 2) throw std::runtime_error("Audio is too short to separate");
     if (!progress(0.01f)) return {};
+    // Validate before starting the model or allocating the full-length stems.
+    for (int channel = 0; channel < std::min(2, source.audio.getNumChannels()); ++channel)
+    {
+        requireValidSamples(source.audio.getReadPointer(channel), static_cast<size_t>(originalLength),
+                            "Source audio contains non-finite or out-of-range samples");
+        if (!progress(0.01f)) return {};
+    }
     initialiseRuntime(model);
     Ort::Env environment(ORT_LOGGING_LEVEL_WARNING, "ChopStation");
     Ort::SessionOptions options;
@@ -229,6 +251,7 @@ StemSources separateAudio(const AudioSource& source, const juce::File& model, co
             inputReader.read(channel,samples+retained,count-retained);
             std::fill(samples+count,samples+segment,0.0f);
         }
+        requireValidSamples(input.data(), input.size(), "Stem input resampling produced non-finite or out-of-range samples");
         const bool silent = std::all_of(input.begin(),input.end(),[](float sample){return sample==0.0f;});
         std::vector<Ort::Value> result;
         const float* data = nullptr;
@@ -237,9 +260,12 @@ StemSources separateAudio(const AudioSource& source, const juce::File& model, co
             auto tensor=Ort::Value::CreateTensor<float>(memory,input.data(),input.size(),shape.data(),shape.size());
             result=session.Run(Ort::RunOptions{nullptr},inputNames,&tensor,1,outputNames,1);
             if (result.empty() || !result[0].IsTensor()) throw std::runtime_error("Unexpected stem model output");
-            const auto resultShape=result[0].GetTensorTypeAndShapeInfo().GetShape();
-            if (resultShape!=std::vector<int64_t>{1,4,2,segment}) throw std::runtime_error("The selected model is not a supported four-stem HTDemucs export");
+            const auto resultInfo = result[0].GetTensorTypeAndShapeInfo();
+            if (resultInfo.GetElementType() != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT
+                || resultInfo.GetShape() != std::vector<int64_t>{1,4,2,segment})
+                throw std::runtime_error("The selected model is not a supported four-stem float32 HTDemucs export");
             data=result[0].GetTensorData<float>();
+            requireValidSamples(data, resultInfo.GetElementCount(), "Stem model produced non-finite or out-of-range samples");
         }
         const bool final = chunk+1==chunks;
         const int finalized = final ? count : stride;
@@ -268,6 +294,9 @@ StemSources separateAudio(const AudioSource& source, const juce::File& model, co
         if (!writers[static_cast<size_t>(index*2)].complete() || !writers[static_cast<size_t>(index*2+1)].complete())
             throw std::runtime_error("Stem resampling did not produce the full source length");
         auto& result = audio[static_cast<size_t>(index)];
+        for (int channel = 0; channel < result->audio.getNumChannels(); ++channel)
+            requireValidSamples(result->audio.getReadPointer(channel), static_cast<size_t>(originalLength),
+                                "Stem output resampling produced non-finite or out-of-range samples");
         analyse(*result); result->bpm=source.bpm; result->downbeat=source.downbeat;
         outputs[static_cast<size_t>(stem)]=result;
         if(!progress(0.94f+0.015f*(stem+1)))return {};

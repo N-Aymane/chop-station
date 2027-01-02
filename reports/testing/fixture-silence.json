@@ -1,0 +1,14 @@
+{
+  "file": "build\\studio-fixtures\\silence.wav",
+  "sample_rate": 44100,
+  "frames": 44100,
+  "channels": [
+    {
+      "channel": 0,
+      "peak": 0.0,
+      "rms": 0.0,
+      "clipped_samples": 0,
+      "silent": true
+    }
+  ]
+}

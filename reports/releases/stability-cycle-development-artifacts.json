@@ -1,0 +1,27 @@
+[
+  {
+    "path": "build/ChopStation_artefacts/Release/VST3/Chop Station.vst3/Contents/x86_64-win/Chop Station.vst3",
+    "bytes": 9235968,
+    "sha256": "34f819d48acbb593058beca979ab3b1f362e01bc088e8010d43cee848afeed44"
+  },
+  {
+    "path": "build/ChopStation_artefacts/Release/Standalone/Chop Station.exe",
+    "bytes": 9244160,
+    "sha256": "f454ea295ceddab15f433803713aa276a2535d76883feb2b31147c9460ba8cbf"
+  },
+  {
+    "path": "build/Release/ChopStationSmoke.exe",
+    "bytes": 8726528,
+    "sha256": "157bbbffdd4af4347f2d3ac7fba489d79b8756313849d5a7268396ab23481a6b"
+  },
+  {
+    "path": "build/ChopStation_artefacts/Release/VST3/Chop Station.vst3/Contents/x86_64-win/htdemucs.onnx",
+    "bytes": 316446953,
+    "sha256": "68d0bf16428ef66e692cdff8a9ccf28f1ef3f69440d57e58605a4cc55fcc5e74"
+  },
+  {
+    "path": "build/ChopStation_artefacts/Release/VST3/Chop Station.vst3/Contents/x86_64-win/onnxruntime.dll",
+    "bytes": 14186016,
+    "sha256": "dec964ab1ee36cc9b0ae247d13b376627992fc57dec0454354017ab8fd84f1ea"
+  }
+]

@@ -1,7 +1,7 @@
 #include "Editor.h"
 #include <algorithm>
 #include <cmath>
-#include <limits>
+#include <exception>
 
 namespace chop
 {
@@ -43,6 +43,19 @@ juce::String sampleTime(int sample, double rate)
 {
     const int seconds = static_cast<int>(sample / rate);
     return juce::String(seconds / 60) + ":" + juce::String(seconds % 60).paddedLeft('0',2);
+}
+
+bool writePresetFile(const juce::File& target, const juce::MemoryBlock& bytes)
+{
+    if (bytes.getSize() == 0) return false;
+    juce::TemporaryFile temporary(target, juce::TemporaryFile::useHiddenFile);
+    auto stream = temporary.getFile().createOutputStream();
+    if (!stream || !stream->write(bytes.getData(), bytes.getSize())) return false;
+    stream->flush();
+    const bool complete = stream->getStatus().wasOk();
+    stream.reset();
+    return complete && temporary.getFile().getSize() == static_cast<juce::int64>(bytes.getSize())
+        && temporary.overwriteTargetFileWithTemporary();
 }
 }
 Editor::Editor(Processor& p) : AudioProcessorEditor(p), processor(p)
@@ -91,9 +104,57 @@ Editor::Editor(Processor& p) : AudioProcessorEditor(p), processor(p)
             const int mode=saving?(juce::FileBrowserComponent::saveMode|juce::FileBrowserComponent::warnAboutOverwriting):(juce::FileBrowserComponent::openMode|juce::FileBrowserComponent::canSelectFiles);
             safe->chooser->launchAsync(mode,[safe,saving](const juce::FileChooser& fc){
                 if(!safe || fc.getResult()==juce::File{})return;
-                juce::MemoryBlock bytes;
-                if(saving){safe->processor.getStateInformation(bytes);fc.getResult().withFileExtension("chop").replaceWithData(bytes.getData(),bytes.getSize());}
-                else if(fc.getResult().loadFileAsData(bytes)&&bytes.getSize()<=static_cast<size_t>(std::numeric_limits<int>::max()))safe->processor.setStateInformation(bytes.getData(),static_cast<int>(bytes.getSize()));
+                const auto file = fc.getResult();
+                auto showFailure = [safe](const juce::String& message) {
+                    juce::AlertWindow::showMessageBoxAsync(juce::MessageBoxIconType::WarningIcon,
+                                                          "Preset", message, "OK", safe.getComponent());
+                };
+                try
+                {
+                    juce::MemoryBlock bytes;
+                    if (saving)
+                    {
+                        safe->processor.getStateInformation(bytes);
+                        if (!writePresetFile(file.withFileExtension("chop"), bytes))
+                            showFailure("Could not save the preset. Check available storage and file permissions.");
+                    }
+                    else
+                    {
+                        const auto size = file.getSize();
+                        if (size <= 0 || size > Processor::maxSerializedStateBytes)
+                        {
+                            showFailure("The preset is empty or exceeds the supported size.");
+                            return;
+                        }
+                        auto stream = file.createInputStream();
+                        if (!stream || stream->getTotalLength() != size)
+                        {
+                            showFailure("Could not read the complete preset. Your current pads are preserved.");
+                            return;
+                        }
+                        bytes.setSize(static_cast<size_t>(size));
+                        auto* destination = static_cast<char*>(bytes.getData());
+                        juce::int64 offset = 0;
+                        while (offset < size)
+                        {
+                            const auto count = static_cast<int>(std::min<juce::int64>(size - offset, 1024 * 1024));
+                            const auto received = stream->read(destination + offset, count);
+                            if (received <= 0) break;
+                            offset += received;
+                        }
+                        if (offset != size || stream->getNumBytesRemaining() != 0)
+                        {
+                            showFailure("Could not read the complete preset. Your current pads are preserved.");
+                            return;
+                        }
+                        if (!safe->processor.restoreState(bytes.getData(), static_cast<int>(bytes.getSize())))
+                            showFailure("The preset could not be restored. Your current pads are preserved.");
+                    }
+                }
+                catch (const std::exception&)
+                {
+                    showFailure("The preset operation could not be completed. Check available memory and storage.");
+                }
             });
         });
     };
@@ -108,7 +169,11 @@ Editor::Editor(Processor& p) : AudioProcessorEditor(p), processor(p)
     zoomOut.onClick=[this]{zoom=std::max(1.0f,zoom/2);scroll.getProperties().set("visibleFraction",1.0f/zoom);repaint(waveArea);}; zoomIn.onClick=[this]{zoom=std::min(16.0f,zoom*2);scroll.getProperties().set("visibleFraction",1.0f/zoom);repaint(waveArea);};
     reverse.onClick=[this]{processor.update([this](State& s){auto& q=s.pads[static_cast<size_t>(selected)];q.reverse=!q.reverse;});};
     gate.onClick=[this]{processor.update([this](State& s){auto& q=s.pads[static_cast<size_t>(selected)];q.gate=!q.gate;});};
-    exportAudio.onClick=[this]{auto f=processor.exportPad(selected); if(f.existsAsFile()) juce::DragAndDropContainer::performExternalDragDropOfFiles({f.getFullPathName()},false,this);};
+    exportAudio.onClick=[this]{
+        auto f=processor.exportPad(selected);
+        if(f.existsAsFile()) juce::DragAndDropContainer::performExternalDragDropOfFiles({f.getFullPathName()},false,this);
+        else juce::AlertWindow::showMessageBoxAsync(juce::MessageBoxIconType::WarningIcon, "Export WAV", "No WAV slice could be exported. Select a populated pad and check available storage.", "OK", this);
+    };
     record.onClick=[this]{processor.setRecording(!processor.isRecording());};
     exportMidi.addMouseListener(this,false);
     gridCount.getProperties().set("studioNumeric",true);
@@ -327,9 +392,10 @@ void Editor::paint(juce::Graphics& g)
     juce::String waveTitle = s->source ? s->source->name + " / " + (s->focus>0?juce::String(stemNames[s->focus-1]):"Original mix") : processor.statusText();
     if (s->source && s->focus>0 && s->focusedAudio() && s->focusedAudio()->audio.getNumSamples()!=s->source->audio.getNumSamples())
         waveTitle = juce::String(stemNames[s->focus-1]) + " / AI excerpt " + sampleTime(s->stemOffset,s->source->sampleRate) + "–" + sampleTime(s->stemOffset+s->focusedAudio()->audio.getNumSamples(),s->source->sampleRate) + " / " + s->source->name;
-    if (processor.importing()) waveTitle = processor.statusText();
-    else if (processor.isSeparating()) waveTitle = processor.statusText() + " / " + juce::String(static_cast<int>(processor.separationProgress()*100)) + "%";
-    else if (processor.statusText().startsWith("Stem separation failed")) waveTitle = processor.statusText();
+    const auto operationStatus = processor.statusText();
+    if (processor.importing()) waveTitle = operationStatus;
+    else if (processor.isSeparating()) waveTitle = operationStatus + " / " + juce::String(static_cast<int>(processor.separationProgress()*100)) + "%";
+    else if (operationStatus.startsWith("Stem separation failed") || operationStatus.startsWith("Import failed") || operationStatus.startsWith("Preset restore failed")) waveTitle = operationStatus;
     text(g,waveTitle,
          {waveHeader.getX()+10,waveHeader.getY(),std::max(8,headerEnd-keyWidth-waveHeader.getX()-16),waveHeader.getHeight()},13.5f,studio::secondary);
     text(g,s->focusedAudio()?s->focusedAudio()->key:"--",{headerEnd-keyWidth,waveHeader.getY(),keyWidth,waveHeader.getHeight()},13,studio::amber,juce::Justification::centredRight,false,true);
@@ -577,7 +643,13 @@ void Editor::mouseDrag(const juce::MouseEvent& e)
 {
     if (e.eventComponent == &exportMidi)
     {
-        if (!exporting && e.getDistanceFromDragStart() > 6) { exporting = true; auto f = processor.exportMidi(); if (f.existsAsFile()) performExternalDragDropOfFiles({f.getFullPathName()}, false, &exportMidi); }
+        if (!exporting && e.getDistanceFromDragStart() > 6)
+        {
+            exporting = true;
+            auto f = processor.exportMidi();
+            if (f.existsAsFile()) performExternalDragDropOfFiles({f.getFullPathName()}, false, &exportMidi);
+            else juce::AlertWindow::showMessageBoxAsync(juce::MessageBoxIconType::WarningIcon, "Export MIDI", "Record a performance, stop recording, then drag it to your DAW. Check available storage if the export still fails.", "OK", this);
+        }
         return;
     }
     if (marker >= 0)
@@ -590,7 +662,15 @@ void Editor::mouseDrag(const juce::MouseEvent& e)
     }
     else if (pressed >= 0 && !exporting && e.mods.isShiftDown() && e.getDistanceFromDragStart() > 10)
     {
-        exporting = true; auto f = processor.exportPad(pressed); if (f.existsAsFile()) performExternalDragDropOfFiles({f.getFullPathName()}, false, this);
+        exporting = true;
+        auto f = processor.exportPad(pressed);
+        if (f.existsAsFile()) performExternalDragDropOfFiles({f.getFullPathName()}, false, this);
+        else
+        {
+            processor.triggerPad(pressed, false);
+            pressed = -1;
+            juce::AlertWindow::showMessageBoxAsync(juce::MessageBoxIconType::WarningIcon, "Export WAV", "No WAV slice could be exported. Select a populated pad and check available storage.", "OK", this);
+        }
     }
 }
 void Editor::mouseMove(const juce::MouseEvent& e)

@@ -65,6 +65,10 @@ public:
     void changeProgramName(int, const juce::String&) override {}
     void getStateInformation(juce::MemoryBlock&) override;
     void setStateInformation(const void*, int) override;
+    bool restoreState(const void*, int);
+    static constexpr int maxAudioFrames = 48000000;
+    // Five stereo source buffers plus sufficient space for the v1-v4 metadata.
+    static constexpr int64_t maxSerializedStateBytes = 5LL * 2 * maxAudioFrames * sizeof(float) + 1048576;
 
     std::shared_ptr<const State> snapshot() const;
     void update(const std::function<void(State&)>& mutate);
@@ -115,6 +119,7 @@ private:
     void render(const State&, juce::AudioBuffer<float>&, int start, int count);
     void assignSlices(State&);
     void startStemJob(const juce::File&, bool makeKit, int requestedFocus = 1);
+    void invalidateSeparation();
     void recordNote(int note, int velocity, int offset);
 
     mutable std::mutex stateMutex;
@@ -132,7 +137,9 @@ private:
     std::array<Voice, 32> voices;
     std::array<std::atomic<bool>, 64> activePads{};
     std::array<Event, 256> events{};
-    std::atomic<unsigned> eventRead { 0 }, eventWrite { 0 };
+    std::atomic<uint64_t> eventRead { 0 }, eventWrite { 0 };
+    // A release dropped by the bounded UI queue is reconciled at its write boundary.
+    std::array<std::atomic<uint64_t>, 64> pendingUiReleases{};
     std::atomic<int> learnPad { -1 }, learnedNote { -1 }, currentSample { -1 }, currentSource { -1 };
     std::atomic<float> peak { 0 }, leftPeak { 0 }, rightPeak { 0 };
     std::array<std::atomic<float>, 4> stemPeaks{};

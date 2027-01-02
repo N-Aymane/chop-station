@@ -1,0 +1,14 @@
+{
+  "file": "build\\studio-fixtures\\sine.wav",
+  "sample_rate": 44100,
+  "frames": 44100,
+  "channels": [
+    {
+      "channel": 0,
+      "peak": 0.499969482421875,
+      "rms": 0.353542278061553,
+      "clipped_samples": 0,
+      "silent": false
+    }
+  ]
+}

@@ -1,0 +1,3 @@
+# Performance evidence
+
+Store measurements with hardware, build, workload, sample rate, buffer size, metric definitions and raw logs. The stability cycle contains the [pre-optimization baseline](stability-cycle-callback.csv), [optimized run](stability-cycle-callback-optimized.csv), [repeat](stability-cycle-callback-optimized-repeat.csv), and [joined comparison](stability-cycle-comparison.csv). See the [engineering report](../audits/stability-cycle-engineering-report.md) for interpretation. Offline callback wall time has been measured; host scheduling, callback allocation instrumentation, peak RSS, stem remix and GUI profiling remain pending.

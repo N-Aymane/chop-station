@@ -1,7 +1,11 @@
 #include "Processor.h"
+#include <chrono>
 #include <cmath>
+#include <iomanip>
+#include <limits>
 #include <iostream>
 #include <numeric>
+#include <stdexcept>
 
 namespace
 {
@@ -9,6 +13,342 @@ bool check(bool result, const char* description)
 {
     std::cout << (result ? "PASS " : "FAIL ") << description << '\n';
     return result;
+}
+
+bool finiteAudio(const juce::AudioBuffer<float>& audio)
+{
+    for (int channel = 0; channel < audio.getNumChannels(); ++channel)
+        for (int sample = 0; sample < audio.getNumSamples(); ++sample)
+            if (!std::isfinite(audio.getSample(channel, sample))) return false;
+    return true;
+}
+
+// Construct IEEE-float WAV bytes directly so non-finite values reach the decoder.
+bool writeFloatWave(const juce::File& file, int rate, int channels, bool malformed)
+{
+    constexpr int samples = 16384;
+    const int dataBytes = channels * samples * 4;
+    juce::MemoryOutputStream out;
+    out.write("RIFF", 4);
+    out.writeInt(36 + dataBytes);
+    out.write("WAVEfmt ", 8);
+    out.writeInt(16);
+    out.writeShort(3);
+    out.writeShort(static_cast<short>(channels));
+    out.writeInt(rate);
+    out.writeInt(rate * channels * 4);
+    out.writeShort(static_cast<short>(channels * 4));
+    out.writeShort(32);
+    out.write("data", 4);
+    out.writeInt(dataBytes);
+    for (int i = 0; i < samples; ++i)
+        for (int channel = 0; channel < channels; ++channel)
+        {
+            float value = channel == 0 ? 0.25f : -0.125f;
+            if (malformed && i == 0) value = std::numeric_limits<float>::quiet_NaN();
+            if (malformed && i == 1) value = std::numeric_limits<float>::infinity();
+            out.writeFloat(value);
+        }
+    return file.replaceWithData(out.getData(), out.getDataSize());
+}
+
+bool waitForImport(chop::Processor& processor)
+{
+    for (int i = 0; i < 500 && processor.importing(); ++i)
+        juce::Thread::sleep(10);
+    return !processor.importing();
+}
+
+void configureMatrixPad(chop::Processor& processor, int bus)
+{
+    processor.update([bus](chop::State& s) {
+        s.bank = 0;
+        s.focus = 0;
+        auto& pad = s.pads[0];
+        pad = chop::Pad{};
+        pad.start = 0;
+        pad.end = s.source->audio.getNumSamples();
+        pad.output = bus;
+        pad.gate = true;
+        pad.release = 0.002f;
+    });
+}
+
+bool renderMatrixCase(chop::Processor& processor, int sourceChannels, int rate, int blockSize, int bus, int targetChannel)
+{
+    configureMatrixPad(processor, bus);
+    processor.prepareToPlay(rate, std::max(blockSize, 512));
+    juce::AudioBuffer<float> audio(processor.getTotalNumOutputChannels(), blockSize);
+    juce::MidiBuffer midi;
+    const int offset = blockSize / 2;
+    midi.addEvent(juce::MidiMessage::noteOn(1, 36, static_cast<juce::uint8>(127)), offset);
+    processor.processBlock(audio, midi);
+
+    bool valid = finiteAudio(audio)
+        && audio.getSample(targetChannel, offset) > 0.00001f
+        && (sourceChannels == 1 ? audio.getSample(targetChannel + 1, offset) > 0.00001f
+                                : audio.getSample(targetChannel + 1, offset) < -0.00001f);
+    for (int channel = 0; channel < audio.getNumChannels(); ++channel)
+        for (int i = 0; i < blockSize; ++i)
+            if (i < offset || (channel != targetChannel && channel != targetChannel + 1))
+                valid = valid && std::abs(audio.getSample(channel, i)) < 1.0e-7f;
+
+    // Vary the next block size, release gate, then verify silence after the fade.
+    audio.setSize(processor.getTotalNumOutputChannels(), 512);
+    midi.addEvent(juce::MidiMessage::noteOff(1, 36), 0);
+    processor.processBlock(audio, midi);
+    valid = valid && finiteAudio(audio);
+    processor.processBlock(audio, midi);
+    valid = valid && finiteAudio(audio) && !processor.padActive(0);
+    for (int channel = 0; channel < audio.getNumChannels(); ++channel)
+        valid = valid && audio.getMagnitude(channel, 0, audio.getNumSamples()) < 1.0e-7f;
+
+    if (!valid)
+        std::cout << "Matrix case: source channels=" << sourceChannels << " rate=" << rate
+                  << " block=" << blockSize << " pad bus=" << bus << " target=" << targetChannel << '\n';
+    processor.releaseResources();
+    return valid;
+}
+
+bool testRenderMatrix()
+{
+    constexpr int rates[] = {22050, 44100, 48000, 96000, 192000};
+    constexpr int blocks[] = {1, 16, 64, 128, 512, 1024, 2048};
+    bool ok = true;
+    for (int channels : {1, 2})
+    {
+        juce::TemporaryFile fixture(".wav");
+        const int sourceRate = channels == 1 ? 44100 : 48000;
+        if (!check(writeFloatWave(fixture.getFile(), sourceRate, channels, false), "Write finite float WAV fixture")) return false;
+        chop::Processor processor;
+        processor.importFile(fixture.getFile());
+        const bool completed = waitForImport(processor);
+        const auto state = processor.snapshot();
+        const bool imported = completed && state->source && state->source->audio.getNumChannels() == channels
+            && state->source->sampleRate == sourceRate && finiteAudio(state->source->audio);
+        if (!check(imported, channels == 1 ? "Import mono IEEE-float WAV" : "Import stereo IEEE-float WAV")) return false;
+
+        auto layout = processor.getBusesLayout();
+        layout.outputBuses.set(1, juce::AudioChannelSet::stereo());
+        if (!check(processor.setBusesLayout(layout), "Enable stereo auxiliary output")) return false;
+        for (int rate : rates)
+            for (int block : blocks)
+            {
+                ok &= renderMatrixCase(processor, channels, rate, block, 0, 0);
+                ok &= renderMatrixCase(processor, channels, rate, block, 1, 2);
+                ok &= renderMatrixCase(processor, channels, rate, block, 7, 0); // Disabled output falls back to master.
+            }
+    }
+    return check(ok, "210 render cases: sample rate, block size, MIDI timing, gate, auxiliary routing, silence and finite output");
+}
+
+bool testGateOverflow(chop::Processor& processor)
+{
+    configureMatrixPad(processor, 0);
+    processor.update([](chop::State& state) { state.pads[63] = chop::Pad{}; });
+    processor.prepareToPlay(44100, 512);
+    juce::AudioBuffer<float> audio(2, 512);
+    juce::MidiBuffer midi;
+    processor.triggerPad(0, true);
+    for (int i = 0; i < 255; ++i)
+        processor.triggerPad(63, (i & 1) == 0);
+    processor.triggerPad(0, false); // Full UI queue: this release must survive overflow.
+    processor.processBlock(audio, midi);
+    processor.processBlock(audio, midi);
+    bool ok = check(!processor.padActive(0) && finiteAudio(audio)
+                    && audio.getMagnitude(0, audio.getNumSamples()) < 1.0e-7f,
+                    "Gate release survives full UI event queue");
+    processor.triggerPad(0, true);
+    processor.processBlock(audio, midi);
+    ok &= check(processor.padActive(0) && finiteAudio(audio)
+                && audio.getMagnitude(0, audio.getNumSamples()) > 0.001f,
+                "Gate pad can retrigger after queue overflow");
+    processor.triggerPad(0, false);
+    processor.processBlock(audio, midi);
+    ok &= check(!processor.padActive(0), "Gate pad releases normally after queue overflow");
+    processor.releaseResources();
+    return ok;
+}
+
+// Independent fixtures for the four supported on-disk state versions.
+juce::MemoryBlock makeStateFixture(int version, bool malformedAudio = false, bool oversized = false)
+{
+    constexpr int samples = 4096;
+    juce::MemoryOutputStream out;
+    out.writeInt(0x43535431);
+    out.writeInt(version);
+    out.writeInt(0); out.writeInt(16); out.writeDouble(120.0);
+    out.writeFloat(0.5f); out.writeBool(true); out.writeBool(false); out.writeBool(false); out.writeInt(2);
+    if (version >= 4) out.writeBool(false);
+    for (int i = 0; i < 64; ++i)
+    {
+        for (int value : {0, i == 0 ? samples : 0, 36 + i % 16, 0, 0, 0}) out.writeInt(value);
+        if (version >= 2) out.writeInt(0);
+        for (float value : {0.0f, 0.0f, 1.0f, 0.85f, 0.0f, 0.0f, 18000.0f, 0.707f, 0.002f, 0.005f})
+            out.writeFloat(value);
+        out.writeBool(false); out.writeBool(false);
+    }
+    out.writeBool(true);
+    out.writeString("State fixture v" + juce::String(version));
+    out.writeDouble(44100.0); out.writeDouble(120.0); out.writeInt(0); out.writeString("--");
+    out.writeInt(2); out.writeInt(oversized ? 48000001 : samples);
+    for (int channel = 0; channel < 2; ++channel)
+        for (int i = 0; i < samples; ++i)
+            out.writeFloat(malformedAudio && i == 0 ? std::numeric_limits<float>::quiet_NaN()
+                           : malformedAudio && i == 1 ? std::numeric_limits<float>::infinity() : 0.25f);
+    if (version >= 2)
+    {
+        out.writeInt(0);
+        if (version >= 3) out.writeInt(0);
+        for (int stem = 0; stem < 4; ++stem)
+        {
+            out.writeFloat(1.0f); out.writeBool(false); out.writeBool(false); out.writeBool(false);
+        }
+    }
+    return out.getMemoryBlock();
+}
+
+bool restoreState(chop::Processor& processor, const juce::MemoryBlock& bytes)
+{
+    return processor.restoreState(bytes.getData(), static_cast<int>(bytes.getSize()));
+}
+
+bool testMalformedInputs()
+{
+    bool ok = true;
+    chop::Processor processor;
+    for (int version : {1, 2, 3, 4})
+    {
+        const bool accepted = restoreState(processor, makeStateFixture(version));
+        const auto restored = processor.snapshot();
+        const auto description = "Restore valid embedded state v" + juce::String(version);
+        ok &= check(accepted && restored->source && restored->source->name == "State fixture v" + juce::String(version)
+                    && restored->source->audio.getNumSamples() == 4096 && restored->pads[0].end == 4096
+                    && finiteAudio(restored->source->audio), description.toRawUTF8());
+    }
+    const auto prior = processor.snapshot();
+    if (!prior->source) return false;
+    auto truncated = makeStateFixture(4);
+    truncated.setSize(truncated.getSize() - 100);
+    ok &= check(!restoreState(processor, truncated) && processor.snapshot() == prior, "Truncated state preserves prior project");
+    ok &= check(!restoreState(processor, makeStateFixture(4, false, true)) && processor.snapshot() == prior, "Oversized state preserves prior project");
+    ok &= check(!processor.restoreState(nullptr, 1) && processor.snapshot() == prior, "Null state input preserves prior project");
+    ok &= check(!restoreState(processor, makeStateFixture(4, true)) && processor.snapshot() == prior,
+                "Non-finite embedded audio rejected with prior project intact");
+
+    juce::TemporaryFile malformed(".wav"), recovered(".wav");
+    if (!check(writeFloatWave(malformed.getFile(), 44100, 2, true), "Write malformed float WAV")) return false;
+    processor.importFile(malformed.getFile());
+    ok &= check(waitForImport(processor), "Malformed float WAV worker completes");
+    const auto afterImport = processor.snapshot();
+    ok &= check(afterImport->source && finiteAudio(afterImport->source->audio),
+                "Non-finite imported audio rejected or sanitized");
+    processor.importFile(juce::File{}); // Invalid path must not destroy the loaded project.
+    ok &= check(waitForImport(processor) && processor.snapshot() == afterImport, "Invalid import preserves loaded project and clears busy state");
+    if (!check(writeFloatWave(recovered.getFile(), 48000, 2, false), "Write recovery WAV")) return false;
+    processor.importFile(recovered.getFile());
+    const bool complete = waitForImport(processor);
+    const auto recoveredState = processor.snapshot();
+    const bool recoveredValid = complete && recoveredState->source && recoveredState->source->name == recovered.getFile().getFileName()
+        && recoveredState->source->sampleRate == 48000 && finiteAudio(recoveredState->source->audio);
+    ok &= check(recoveredValid, "Valid import succeeds after malformed input");
+    if (recoveredValid)
+    {
+        ok &= check(renderMatrixCase(processor, 2, 44100, 512, 0, 0), "Recovered project renders finite audio");
+        ok &= testGateOverflow(processor);
+    }
+    return ok;
+}
+
+bool testStemInputValidation()
+{
+#if CHOP_HAS_ONNX
+    // A deliberately non-model file lets invalid inputs reach validation without loading ONNX.
+    juce::TemporaryFile model(".onnx");
+    if (!model.getFile().replaceWithText("invalid model placeholder")) return false;
+    chop::AudioSource input;
+    input.audio.setSize(2, 4096);
+    input.audio.clear();
+    input.audio.setSample(1, 10, std::numeric_limits<float>::infinity());
+    bool rejectedSamples = false, rejectedRate = false;
+    try { chop::separateAudio(input, model.getFile(), [](float) { return true; }); }
+    catch (const std::runtime_error& error) { rejectedSamples = juce::String(error.what()).contains("non-finite"); }
+    input.audio.clear();
+    input.sampleRate = std::numeric_limits<double>::quiet_NaN();
+    try { chop::separateAudio(input, model.getFile(), [](float) { return true; }); }
+    catch (const std::runtime_error& error) { rejectedRate = juce::String(error.what()).contains("sample rate"); }
+    bool ok = check(rejectedSamples, "Stem engine rejects invalid right-channel sample before model load");
+    ok &= check(rejectedRate, "Stem engine rejects non-finite rate before model load");
+    return ok;
+#else
+    std::cout << "SKIP Stem input validation (ONNX disabled in this build)\n";
+    return true;
+#endif
+}
+
+bool benchmarkCallbacks()
+{
+    constexpr int sourceRate = 48000;
+    constexpr int frames = sourceRate * 10;
+    constexpr int warmupBlocks = 16;
+    constexpr int measuredBlocks = 256;
+    auto source = std::make_shared<chop::AudioSource>();
+    source->sampleRate = sourceRate;
+    source->audio.setSize(2, frames);
+    for (int channel = 0; channel < 2; ++channel)
+        for (int frame = 0; frame < frames; ++frame)
+            source->audio.setSample(channel, frame, static_cast<float>(0.01 * std::sin(2.0 * juce::MathConstants<double>::pi
+                * (channel == 0 ? 220.0 : 330.0) * frame / sourceRate)));
+
+    std::cout << "benchmark_source=stereo_sine_220_330Hz,source_rate=" << sourceRate
+              << ",warmup_blocks=" << warmupBlocks << ",measured_blocks=" << measuredBlocks << '\n';
+    std::cout << "rate_hz,block_frames,voices,workload,p50_us,p95_us,p99_us,max_us,deadline_us,max_deadline_ratio,verified\n";
+    std::cout << std::fixed << std::setprecision(3);
+    bool ok = true;
+    for (int rate : {44100, 48000, 96000})
+        for (int block : {64, 512})
+            for (int voiceCount : {1, 16, 32})
+                for (bool effects : {false, true})
+                {
+                    chop::Processor processor;
+                    processor.update([&](chop::State& state) {
+                        state.source = source;
+                        for (auto& pad : state.pads)
+                        {
+                            pad.start = 0;
+                            pad.end = frames;
+                            if (effects) { pad.drive = 0.5f; pad.stretch = 1.5f; }
+                        }
+                    });
+                    processor.prepareToPlay(rate, block);
+                    juce::AudioBuffer<float> audio(2, block);
+                    juce::MidiBuffer midi;
+                    for (int pad = 0; pad < voiceCount; ++pad) processor.triggerPad(pad, true);
+                    for (int i = 0; i < warmupBlocks; ++i) processor.processBlock(audio, midi);
+
+                    std::array<double, measuredBlocks> elapsed{};
+                    for (auto& duration : elapsed)
+                    {
+                        const auto started = std::chrono::steady_clock::now();
+                        processor.processBlock(audio, midi);
+                        const auto finished = std::chrono::steady_clock::now();
+                        duration = std::chrono::duration<double, std::micro>(finished - started).count();
+                    }
+                    bool verified = finiteAudio(audio) && audio.getMagnitude(0, block) > 0.000001f;
+                    for (int pad = 0; pad < voiceCount; ++pad) verified = verified && processor.padActive(pad);
+                    ok = ok && verified;
+                    std::sort(elapsed.begin(), elapsed.end());
+                    auto percentile = [&elapsed](double fraction) {
+                        const auto rank = static_cast<size_t>(std::ceil(fraction * static_cast<double>(elapsed.size())));
+                        return elapsed[rank - 1];
+                    };
+                    const double deadline = static_cast<double>(block) / rate * 1.0e6;
+                    std::cout << rate << ',' << block << ',' << voiceCount << ',' << (effects ? "drive_stretch" : "default")
+                              << ',' << percentile(0.50) << ',' << percentile(0.95) << ',' << percentile(0.99)
+                              << ',' << elapsed.back() << ',' << deadline << ',' << elapsed.back() / deadline
+                              << ',' << (verified ? "true" : "false") << '\n';
+                }
+    return ok;
 }
 
 bool controlsFit(juce::AudioProcessorEditor& editor, int width, int height)
@@ -43,6 +383,15 @@ bool controlsFit(juce::AudioProcessorEditor& editor, int width, int height)
 int main(int argc, char** argv)
 {
     juce::ScopedJuceInitialiser_GUI initialise;
+    if (argc == 2 && juce::String(argv[1]) == "--matrix")
+    {
+        bool ok = testRenderMatrix();
+        ok &= testMalformedInputs();
+        ok &= testStemInputValidation();
+        return ok ? 0 : 1;
+    }
+    if (argc == 2 && juce::String(argv[1]) == "--benchmark")
+        return benchmarkCallbacks() ? 0 : 1;
     chop::Processor processor;
     const bool aiTest=argc>=3 && juce::String(argv[1])=="--ai";
     const int fixtureLength=44100*(aiTest?30:1);
@@ -93,6 +442,7 @@ int main(int argc, char** argv)
     restored.setStateInformation(saved.getData(), static_cast<int>(saved.getSize()));
     const auto reopened = restored.snapshot();
     ok &= check(reopened->source != nullptr && reopened->source->audio.getNumSamples() == fixtureLength && reopened->pads[0].end == edited->pads[0].end, "Embedded source and markers restore after original is removed");
+    if (!reopened->source) return 1;
     auto monoOwner=std::make_unique<chop::Processor>();
     auto& monoProcessor=*monoOwner;
     monoProcessor.setStateInformation(saved.getData(),static_cast<int>(saved.getSize()));
@@ -170,13 +520,14 @@ int main(int argc, char** argv)
         if(complete)
         {
             double signalEnergy=0,errorEnergy=0;bool finite=true;
-            for(int i=0;i<fixtureLength;++i)
-            {
-                const float reference=separated->source->audio.getSample(0,i);
-                float reconstructed=0;
-                for(const auto& stem:separated->stems){const float value=stem->audio.getSample(0,i);finite=finite&&std::isfinite(value);reconstructed+=value;}
-                signalEnergy+=reference*reference;const double error=reference-reconstructed;errorEnergy+=error*error;
-            }
+            for(int channel=0;channel<2;++channel)
+                for(int i=0;i<fixtureLength;++i)
+                {
+                    const float reference=separated->source->audio.getSample(channel,i);
+                    float reconstructed=0;
+                    for(const auto& stem:separated->stems){const float value=stem->audio.getSample(channel,i);finite=finite&&std::isfinite(value);reconstructed+=value;}
+                    signalEnergy+=reference*reference;const double error=reference-reconstructed;errorEnergy+=error*error;
+                }
             ok &= check(finite,"All separated audio samples are finite");
             std::cout<<"Stem-sum relative RMS error: "<<std::sqrt(errorEnergy/std::max(signalEnergy,1.0e-9))<<'\n';
             restored.update([](chop::State& s){s.focus=1;s.count=16;s.mode=chop::ChopMode::smart;});
@@ -229,7 +580,7 @@ int main(int argc, char** argv)
         auto kit=kitProcessor.snapshot();
         std::cout<<kitProcessor.statusText()<<'\n';
         ok &= check(kit->mode==chop::ChopMode::beatKit&&kit->hasFullStems(),"AI beat kit created while retaining full-length stems");
-        if(kit->stems[0])
+        if(kit->mode==chop::ChopMode::beatKit&&kit->hasFullStems())
         {
             std::array<int,4> counts{};
             bool valid=true;
@@ -270,9 +621,14 @@ int main(int argc, char** argv)
         for(const auto& stem:stems)
         {
             aligned=aligned&&stem&&stem->audio.getNumSamples()==length&&stem->sampleRate==rate&&stem->audio.getNumChannels()==2;
-            if(stem){firstPeak=std::max(firstPeak,stem->audio.getMagnitude(rate,rate));lastPeak=std::max(lastPeak,stem->audio.getMagnitude(length-rate*2,rate));}
+            if(stem&&stem->audio.getNumSamples()==length&&stem->audio.getNumChannels()==2)
+            {
+                aligned=aligned&&finiteAudio(stem->audio);
+                firstPeak=std::max(firstPeak,stem->audio.getMagnitude(rate,rate));
+                lastPeak=std::max(lastPeak,stem->audio.getMagnitude(length-rate*2,rate));
+            }
         }
-        ok &= check(aligned,"Over-five-minute 22.05 kHz audio produces four full-length, aligned stereo stems");
+        ok &= check(aligned,"Over-five-minute 22.05 kHz audio produces four finite, full-length, aligned stereo stems");
         ok &= check(firstPeak>0.001f&&lastPeak>0.001f,"Stem audio is present near both start and end of long source");
         if(aligned)
         {

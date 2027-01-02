@@ -31,11 +31,11 @@ flowchart TD
     S --> H[Versioned embedded host state]
 ```
 
-The processor publishes a new state snapshot when audio, slices, parameters or mixer settings change. The audio callback protects the currently read snapshot with an atomic hazard pointer. Older snapshots are reclaimed by the writer after they are no longer visible to the audio thread. Pad mouse events enter a bounded queue; note messages are parsed directly from MIDI buffer bytes. The callback renders preallocated voices and avoids explicit dynamic allocation or mutex acquisition. This design has been smoke-tested, but dedicated real-time allocation instrumentation remains pending.
+The processor publishes a new state snapshot when audio, slices, parameters or mixer settings change. The audio callback protects the currently read snapshot with an atomic hazard pointer. Older snapshots are reclaimed by the writer after they are no longer visible to the audio thread. Pad mouse events enter a bounded queue; a dropped gate release is reconciled at its queue write boundary using a per-pad atomic marker. Multiple dropped releases for one pad can coalesce during overload. Note messages are parsed directly from MIDI buffer bytes. The callback renders preallocated voices and avoids explicit dynamic allocation or mutex acquisition. This design has been smoke-tested, but dedicated real-time allocation instrumentation remains pending.
 
 The processor publishes stem and stereo peak levels and the current playback source through atomic values for the editor's meters and waveform playhead.
 
-An import generation and separation generation prevent stale worker results from replacing the current audio. Separation uses one background worker and can be cancelled between inference chunks.
+An import generation and separation generation prevent stale worker results from replacing the current audio. Start and completion transitions coordinate the state and status locks outside the callback. Failed or cancelled jobs clear their own busy status without replacing valid audio. Separation uses one background worker and can be cancelled between inference chunks.
 
 ## Slicing and playback
 
@@ -47,7 +47,7 @@ The CPU ONNX inference path runs the fixed-length HTDemucs graph at 44.1 kHz in 
 
 ## Host state and portability
 
-State format version 4 serializes pad parameters, the global Mono pads setting, embedded original audio, generated full-track stems or an excerpt and its offset, source assignment, stem focus and mixer settings. The reader also accepts versions 1 through 3. The state format is used by the host and by `.chop` preset files. Large samples increase project size, so the importer and separation engine enforce sample-count limits.
+State format version 4 serializes pad parameters, the global Mono pads setting, embedded original audio, generated full-track stems or an excerpt and its offset, source assignment, stem focus and mixer settings. The reader also accepts versions 1 through 3. The state format is used by the host and by `.chop` preset files. Restore validates the entire layout, metadata and samples before allocating audio buffers or publishing a replacement snapshot. Serialized state is limited to 1,921,048,576 bytes (five maximum-size stereo float buffers plus 1 MiB metadata). Import, restoration and separation accept rates from 8 to 384 kHz and up to 48 million frames per source. The source and both model channels are checked for finite values and extreme magnitudes before analysis/publication. Valid above-unity samples remain supported. Maximum supported projects may still have high memory requirements during recall. Physical allocation-failure and peak-RSS stress tests remain pending.
 
 The model processes the full source through overlapping windows at 44.1 kHz, keeping sequential resampler history and only the overlap tails in temporary audio buffers. Finalized output is written directly into full-length stereo stems at the original sample rate. Exact-silent model chunks are emitted as silence. Previously saved excerpt-only projects remain readable and can be upgraded by clicking a stem button or Split stems. The Beat kit worker ranks an approximately 64-beat passage by signal activity and transient density, then uses energy envelopes, onset timing, low/mid/high drum spectral balance, and phrase length to rank non-overlapping samples within that passage of each full-length stem. Pad offsets are absolute positions in the full stem timeline. These are deterministic musical heuristics applied to the AI model outputs.
 

@@ -1,0 +1,14 @@
+{
+  "file": "build\\studio-fixtures\\pink.wav",
+  "sample_rate": 44100,
+  "frames": 44100,
+  "channels": [
+    {
+      "channel": 0,
+      "peak": 0.697662353515625,
+      "rms": 0.15880041537438883,
+      "clipped_samples": 0,
+      "silent": false
+    }
+  ]
+}

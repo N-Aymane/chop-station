@@ -1,0 +1,2 @@
+[agents]
+max_threads = 3 # three spawned threads plus CTO = four active threads

@@ -3,3 +3,12 @@
 /.vs/
 /out/
 *.user
+
+# Local validation logs and machine-specific agent traces.
+/reports/testing/**/*.log
+/reports/testing/**/*.xml
+/reports/testing/**/*.jsonl
+/reports/testing/**/pluginval*.txt
+/reports/testing/**/final-pluginval.txt
+/reports/testing/codex-discovery.json
+/reports/testing/run-*/

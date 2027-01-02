@@ -1,0 +1,79 @@
+{
+  "product": "Chop Station",
+  "version": "0.3.2",
+  "date": "2027-01-01",
+  "base_revision": "1712cf0",
+  "build": {
+    "status": "pass",
+    "targets": [
+      "VST3",
+      "Standalone",
+      "Smoke"
+    ],
+    "configuration": "Release",
+    "platform": "Windows x64"
+  },
+  "ctest": {
+    "status": "pass",
+    "suites": 2,
+    "failures": 0,
+    "matrix_render_cases": 210,
+    "total_seconds": 0.69,
+    "xml": "final-ctest.xml"
+  },
+  "pluginval": {
+    "status": "pass",
+    "strictness": 5,
+    "exit_code": 0,
+    "log": "final-pluginval.txt"
+  },
+  "mp3": {
+    "status": "pass",
+    "frames": 46080,
+    "rate_hz": 44100,
+    "log": "final-mp3.log"
+  },
+  "ai": {
+    "status": "pass",
+    "fixture_seconds": 30,
+    "seconds": 41.528,
+    "stereo_relative_stem_sum_rms_error": 0.681193,
+    "log": "final-ai.log"
+  },
+  "full_stems": {
+    "status": "pass",
+    "fixture_seconds": 310,
+    "rate_hz": 22050,
+    "elapsed_seconds": 76.3405946,
+    "log": "final-full-stems.log"
+  },
+  "performance": {
+    "status": "pass",
+    "scenarios_per_run": 36,
+    "optimized_runs": 2,
+    "baseline_max_deadline_ratio": 1.238,
+    "optimized_max_deadline_ratios": [
+      0.903,
+      0.914
+    ],
+    "baseline_deadline_exceeding_scenarios": 1,
+    "optimized_deadline_exceeding_scenarios": [
+      0,
+      0
+    ],
+    "drive_stretch_median_p50_reduction_percent": [
+      42.4,
+      40.91
+    ],
+    "comparison": "../../performance/stability-cycle-comparison.csv"
+  },
+  "independent_review": "No unresolved Critical or High defects in modified production code",
+  "limitations": [
+    "Maximum-size peak RSS and physical OOM stress not performed",
+    "Real-time allocation instrumentation and DAW scheduling not measured",
+    "No listening or bitwise equivalence test",
+    "Interactive disk-full and failure-dialog tests pending",
+    "Commercial licensing and host/platform validation pending"
+  ],
+  "published": false
+}
