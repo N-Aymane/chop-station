@@ -5,6 +5,7 @@ Routine implementation approved in the studio activation request. See [initial a
 - P0 Finite audio/state validation, transactional restore and worker recovery implemented. Remaining work is maximum-size memory/RSS and allocation-failure stress testing.
 - P1 Regression matrix, dropped gate-release reconciliation and initial callback optimization implemented and validated. Remaining work includes voice stealing, aliasing, stem transitions, callback allocation/host profiling and GUI CPU.
 - P2 Import/preset/export failure feedback and safer preset replacement implemented. Remaining work includes edit recovery, accessibility, meter calibration and interactive failure-path validation.
+- Product enhancement: full-audio audition and revised graphite controls are implemented in the current development build. Preview is independent of chop assignments and pad effects.
 - P3 Research automation, beat-kit accuracy, pitch/stretch and presets; approve sound and mapping decisions first.
 - P4 Establish licensing, package provenance, DAW matrix and release readiness.
 

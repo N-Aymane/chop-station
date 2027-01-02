@@ -1,3 +1,5 @@
 # Design system
 
 Preserve existing graphite studio identity in Source/StudioTheme.h/.cpp and Editor.cpp. Inter regular/semibold for labels, JetBrains Mono for precision readouts. Amber accent, blue bass, green vocals and red other; retain labeled cues and contrast. Native tactile pads, waveform toolbar, rotary controls and meters. Layout sizes 1000×700 minimum, 1200×760 default, 1800×1100 maximum. Test DPI 100/150/200%, keyboard focus, screen reader names and mouse/MIDI actions. Avoid whole-editor redraws where measurement supports targeted repaint. Design operation status, clip indications and recovery consistently. No competitor assets.
+
+The full-audio transport uses a prominent amber playback button, a separate stop button, a focused-source progress slider, and elapsed/total time. It is arranged inside the waveform area, distinct from the slice-editing toolbar. Refined graphite surfaces, lighter edges and labels, and metallic rotary caps retain the original amber/stem-color identity while increasing control contrast.

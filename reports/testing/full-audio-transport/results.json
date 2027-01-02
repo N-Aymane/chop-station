@@ -1,0 +1,20 @@
+{
+  "feature": "full_audio_transport",
+  "build": "pass",
+  "ctest_suites": 2,
+  "ctest_failures": 0,
+  "ctest_seconds": 0.36,
+  "pluginval_strictness": 5,
+  "pluginval": "pass",
+  "layout": [
+    "1000x700",
+    "1200x760",
+    "1800x1100"
+  ],
+  "ai": "pass",
+  "ai_seconds": 38.3444,
+  "stereo_relative_stem_sum_rms_error": 0.681193,
+  "independent_review": "no unresolved critical/high or release-blocking medium findings",
+  "published": false,
+  "installed": false
+}

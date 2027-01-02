@@ -84,6 +84,14 @@ public:
     void addBoundary(int sample);
     void removeBoundary(int pad);
     void triggerPad(int pad, bool down);
+    // Whole-source audition transport. Requests are consumed by the audio callback;
+    // the published status contains the next source frame, or -1 when stopped.
+    void playPreview(int source, int startSample = 0);
+    void pausePreview();
+    void stopPreview();
+    bool previewPlaying() const;
+    int previewSample() const;
+    int previewSource() const;
     void learn(int pad) { learnPad.store(pad); }
     void applyMidiLearn();
     juce::String statusText() const;
@@ -117,6 +125,10 @@ private:
     void startVoice(const State&, int pad, int note, float velocity);
     void stopVoice(int note, int pad = -1);
     void render(const State&, juce::AudioBuffer<float>&, int start, int count);
+    void applyPreviewRequest(const State&);
+    void renderPreview(const State&, juce::AudioBuffer<float>&, int start, int count);
+    void resetPreviewPlayback();
+    void publishPreviewStatus();
     void assignSlices(State&);
     void startStemJob(const juce::File&, bool makeKit, int requestedFocus = 1);
     void invalidateSeparation();
@@ -140,6 +152,14 @@ private:
     std::atomic<uint64_t> eventRead { 0 }, eventWrite { 0 };
     // A release dropped by the bounded UI queue is reconciled at its write boundary.
     std::array<std::atomic<uint64_t>, 64> pendingUiReleases{};
+    std::atomic<uint64_t> previewRequest { 0 };
+    std::atomic<uint32_t> previewStatus { 0 };
+    // Audio-thread-owned transport state. The sample buffer is resolved from the
+    // current hazard-protected snapshot; this identity is never dereferenced.
+    const AudioSource* previewAudio = nullptr;
+    int previewSourceId = -1;
+    double previewPosition = 0.0;
+    bool previewActive = false;
     std::atomic<int> learnPad { -1 }, learnedNote { -1 }, currentSample { -1 }, currentSource { -1 };
     std::atomic<float> peak { 0 }, leftPeak { 0 }, rightPeak { 0 };
     std::array<std::atomic<float>, 4> stemPeaks{};

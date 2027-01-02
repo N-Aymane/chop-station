@@ -27,6 +27,9 @@ flowchart TD
     U[Waveform and pad editor] --> S
     S --> P[Preallocated 32-voice render engine]
     M[MIDI events and pad triggers] --> P
+    U --> T[Whole-source audition transport]
+    S --> T
+    T --> B[Master and optional stereo output buses]
     P --> B[Master and optional stereo output buses]
     S --> H[Versioned embedded host state]
 ```
@@ -40,6 +43,8 @@ An import generation and separation generation prevent stale worker results from
 ## Slicing and playback
 
 The initial sampler assigns 16 slices across an imported source. Grid mode supports 4, 8, 16 or 32 divisions. Banks each contain 16 pads; the selected bank receives default MIDI notes 36–51. Individual notes can be learned and individual pads can be assigned to a separated source. Smart slicing combines transient candidates with a musical subdivision fallback and supports zero-crossing snapping. Boundary fades, pitch, granular stretch, filter and envelope controls are applied by the voice renderer.
+
+The whole-source audition transport uses a bounded atomic latest-request mailbox with source identity/generation and source-frame position. The audio callback claims requests and resolves the audio buffer only within its current hazard-protected snapshot. It renders the original or focused stem to master stereo at unity using linear sample-rate conversion. Play/pause, stop and seeking are independent of pad parameters and serialized presets. Starting the audition stops active pads; a valid pad note or MIDI all-sound-off interrupts it at the event sample offset. Import, source/focus replacement and resource release reset the audition. The callback must be active for preview audio and status updates; some hosts suspend processing while their transport is stopped.
 
 ## Offline model
 

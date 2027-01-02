@@ -10,6 +10,15 @@ namespace chop
 namespace
 {
 constexpr float maxSafeAudioMagnitude = 1.0e12f;
+// 26 bits address all supported source frames, three bits encode source + 1,
+// and the remaining bits encode transport action or the published play flag.
+constexpr uint32_t previewFrameMask = (1u << 26) - 1u;
+constexpr uint32_t previewSourceShift = 26;
+constexpr uint32_t previewPlayAction = 1u << 29;
+constexpr uint32_t previewPauseAction = 2u << 29;
+constexpr uint32_t previewStopAction = 3u << 29;
+constexpr uint32_t previewActionMask = 7u << 29;
+static_assert(Processor::maxAudioFrames <= previewFrameMask, "Preview frame encoding must cover the full source");
 bool validAudioSample(float sample)
 {
     // Analysis accumulates powers in floats. Leave headroom even for very long files.
@@ -33,10 +42,20 @@ Processor::Processor() : AudioProcessor(BusesProperties().withOutput("Master", j
     realtime.store(current.get());
 }
 Processor::~Processor() { ++separationGeneration; ++importGeneration; workers.removeAllJobs(true, -1); }
-void Processor::prepareToPlay(double rate, int) { sampleRate = rate; voices = {}; }
+void Processor::prepareToPlay(double rate, int)
+{
+    sampleRate = rate;
+    voices = {};
+    previewRequest.store(0);
+    resetPreviewPlayback();
+    publishPreviewStatus();
+}
 void Processor::releaseResources()
 {
     voices = {};
+    previewRequest.store(0);
+    resetPreviewPlayback();
+    publishPreviewStatus();
     peak.store(0); leftPeak.store(0); rightPeak.store(0);
     currentSample.store(-1); currentSource.store(-1);
     for (auto& value : stemPeaks) value.store(0);
@@ -54,6 +73,13 @@ void Processor::publish(std::shared_ptr<State> next)
 {
     // Preserve the current snapshot if growing the retirement list fails.
     retired.push_back(current);
+    const bool replacedAudio = next->source != current->source || next->stems != current->stems;
+    // All audio identities must advance the source generation, including callers
+    // of update() that directly replace a source buffer.
+    if (replacedAudio && next->sourceGeneration == current->sourceGeneration)
+        ++next->sourceGeneration;
+    if (next->sourceGeneration != current->sourceGeneration || next->focus != current->focus)
+        stopPreview();
     current = std::move(next);
     realtime.store(current.get(), std::memory_order_seq_cst);
     const auto* inUse = hazard.load(std::memory_order_seq_cst);
@@ -116,6 +142,7 @@ void Processor::importFile(const juce::File& file)
         generation = ++importGeneration;
         invalidateSeparation();
         busy.store(true);
+        stopPreview();
     }
     auto finishImport = [this, generation](const char* message, const juce::String& detail = {}) {
         std::lock_guard<std::mutex> lock(statusMutex);
@@ -388,6 +415,88 @@ void Processor::triggerPad(int pad, bool down)
     }
     events[write % events.size()] = {pad, down}; eventWrite.store(write + 1, std::memory_order_release);
 }
+void Processor::playPreview(int source, int startSample)
+{
+    // Pair the request with the generation of the source selected by the UI.
+    // This lock is used only on the requesting thread, never the audio thread.
+    std::lock_guard<std::mutex> lock(stateMutex);
+    const auto* audio = current->audioFor(source);
+    if (busy.load() || !audio || !validSourceFormat(audio->sampleRate, audio->audio.getNumChannels(), audio->audio.getNumSamples()))
+    {
+        stopPreview();
+        return;
+    }
+    const uint32_t frame = static_cast<uint32_t>(juce::jlimit(0, audio->audio.getNumSamples() - 1, startSample));
+    const uint32_t sourceCode = static_cast<uint32_t>(source + 1) << previewSourceShift;
+    previewRequest.store((current->sourceGeneration << 32) | previewPlayAction | sourceCode | frame, std::memory_order_release);
+}
+void Processor::pausePreview()
+{
+    previewRequest.store(previewPauseAction, std::memory_order_release);
+}
+void Processor::stopPreview()
+{
+    previewRequest.store(previewStopAction, std::memory_order_release);
+}
+bool Processor::previewPlaying() const
+{
+    return (previewStatus.load(std::memory_order_acquire) & previewPlayAction) != 0;
+}
+int Processor::previewSample() const
+{
+    const auto encodedStatus = previewStatus.load(std::memory_order_acquire);
+    return encodedStatus == 0 ? -1 : static_cast<int>(encodedStatus & previewFrameMask);
+}
+int Processor::previewSource() const
+{
+    const auto encodedStatus = previewStatus.load(std::memory_order_acquire);
+    return static_cast<int>((encodedStatus >> previewSourceShift) & 7u) - 1;
+}
+void Processor::resetPreviewPlayback()
+{
+    previewAudio = nullptr;
+    previewSourceId = -1;
+    previewPosition = 0.0;
+    previewActive = false;
+}
+void Processor::publishPreviewStatus()
+{
+    const uint32_t encodedStatus = previewSourceId < 0 ? 0u
+        : (static_cast<uint32_t>(previewSourceId + 1) << previewSourceShift)
+            | static_cast<uint32_t>(previewPosition) | (previewActive ? previewPlayAction : 0u);
+    previewStatus.store(encodedStatus, std::memory_order_release);
+}
+void Processor::applyPreviewRequest(const State& state)
+{
+    auto request = previewRequest.load(std::memory_order_acquire);
+    if (request == 0) return;
+    const auto action = static_cast<uint32_t>(request) & previewActionMask;
+    const bool generationMatches = static_cast<uint32_t>(request >> 32) == static_cast<uint32_t>(state.sourceGeneration);
+    if (action == previewPlayAction && !generationMatches && realtime.load(std::memory_order_seq_cst) != &state)
+        return; // This callback may still have the preceding snapshot. Retry next block.
+    if (!previewRequest.compare_exchange_strong(request, 0, std::memory_order_acq_rel))
+        return; // A newer request superseded this one.
+
+    if (action == previewPauseAction)
+    {
+        previewActive = false;
+        return;
+    }
+    resetPreviewPlayback();
+    if (action != previewPlayAction || !generationMatches) return;
+
+    const int source = static_cast<int>((request >> previewSourceShift) & 7u) - 1;
+    const auto* audio = state.audioFor(source);
+    if (!audio || !validSourceFormat(audio->sampleRate, audio->audio.getNumChannels(), audio->audio.getNumSamples()))
+        return;
+    previewAudio = audio;
+    previewSourceId = source;
+    previewPosition = juce::jlimit(0, audio->audio.getNumSamples() - 1, static_cast<int>(request & previewFrameMask));
+    previewActive = true;
+    // Audition and pad performance are exclusive so playback never sums with
+    // already sounding chops or consumes an additional sampler voice.
+    voices = {};
+}
 void Processor::applyMidiLearn()
 {
     const int note = learnedNote.exchange(-1);
@@ -401,6 +510,7 @@ void Processor::startVoice(const State& s, int pad, int note, float velocity)
     const auto& p = s.pads[static_cast<size_t>(pad)];
     const auto* source = s.audioFor(p.source);
     if (!source || p.end <= p.start || p.end > source->audio.getNumSamples()) return;
+    resetPreviewPlayback();
     for (auto& v : voices)
     {
         if (!v.source) continue;
@@ -423,9 +533,48 @@ void Processor::stopVoice(int note, int pad)
 {
     for (auto& v : voices) if (v.source && v.settings.gate && (pad >= 0 ? v.pad == pad : v.note == note)) v.releasing = true;
 }
+void Processor::renderPreview(const State& state, juce::AudioBuffer<float>& output, int start, int count)
+{
+    if (!previewActive) return;
+    // Resolve from the current snapshot. Never dereference an identity retained
+    // from a preceding callback; that snapshot may already have been reclaimed.
+    const auto* source = state.audioFor(previewSourceId);
+    if (!source || source != previewAudio || !std::isfinite(sampleRate) || sampleRate <= 0.0)
+    { resetPreviewPlayback(); return; }
+
+    const auto& audio = source->audio;
+    const int length = audio.getNumSamples();
+    const auto* left = audio.getReadPointer(0);
+    const auto* right = audio.getReadPointer(audio.getNumChannels() - 1);
+    const double step = source->sampleRate / sampleRate;
+    if (!std::isfinite(step) || step <= 0.0) { resetPreviewPlayback(); return; }
+    const int sourceId = previewSourceId;
+    float previewPeak = 0.0f;
+    auto* destinationL = output.getWritePointer(0, start);
+    auto* destinationR = output.getWritePointer(1, start);
+    for (int i = 0; i < count && previewPosition < length; ++i)
+    {
+        const int index = static_cast<int>(previewPosition);
+        const int next = std::min(index + 1, length - 1);
+        const float fraction = static_cast<float>(previewPosition - index);
+        const float l = left[index] * (1.0f - fraction) + left[next] * fraction;
+        const float r = right[index] * (1.0f - fraction) + right[next] * fraction;
+        destinationL[i] += l;
+        destinationR[i] += r;
+        previewPeak = std::max(previewPeak, std::max(std::abs(l), std::abs(r)));
+        previewPosition += step;
+    }
+    if (sourceId > 0)
+    {
+        auto& meter = blockStemPeaks[static_cast<size_t>(sourceId - 1)];
+        meter = std::max(meter, previewPeak);
+    }
+    if (previewPosition >= length) resetPreviewPlayback();
+}
 void Processor::render(const State& state, juce::AudioBuffer<float>& output, int start, int count)
 {
     if (count <= 0) return;
+    renderPreview(state, output, start, count);
     const bool solo = std::any_of(state.stemSolo.begin(),state.stemSolo.end(),[](bool value){return value;});
     std::array<float,4> mixerGains{};
     bool mixerChanged = solo;
@@ -549,7 +698,14 @@ void Processor::processBlock(juce::AudioBuffer<float>& audio, juce::MidiBuffer& 
         s=nullptr;
     }
     if (!s || audio.getNumChannels() < 2) { hazard.store(nullptr); return; }
-    if (playingGeneration != s->sourceGeneration) { voices = {}; playingGeneration = s->sourceGeneration; }
+    if (playingGeneration != s->sourceGeneration)
+    {
+        voices = {};
+        resetPreviewPlayback();
+        playingGeneration = s->sourceGeneration;
+    }
+    if (previewAudio && s->audioFor(previewSourceId) != previewAudio) resetPreviewPlayback();
+    applyPreviewRequest(*s);
     if (s->monoPads)
     {
         Voice* latest = nullptr;
@@ -598,9 +754,14 @@ void Processor::processBlock(juce::AudioBuffer<float>& audio, juce::MidiBuffer& 
                 if (s->pads[static_cast<size_t>(i)].note == note) startVoice(*s,i,note,static_cast<float>(velocity)/127.0f);
         }
         else if (type==0x80 || (type==0x90 && velocity==0)) { stopVoice(note); recordNote(note,0,at); }
-        else if (type==0xb0 && (note==120 || note==123)) for (auto& v : voices) v.releasing = true;
+        else if (type==0xb0 && (note==120 || note==123))
+        {
+            resetPreviewPlayback();
+            for (auto& v : voices) v.releasing = true;
+        }
     }
     render(*s,audio, cursor, audio.getNumSamples() - cursor);
+    publishPreviewStatus();
     for (auto& active : activePads) active.store(false);
     currentSample.store(-1);
     currentSource.store(-1);

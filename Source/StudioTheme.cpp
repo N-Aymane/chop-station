@@ -49,8 +49,9 @@ void surface(juce::Graphics& g, juce::Rectangle<float> bounds, juce::Colour base
 {
     if (bounds.isEmpty()) return;
     const auto inner = bounds.reduced(0.5f);
-    juce::ColourGradient fill(base.brighter(recessed ? 0.005f : 0.045f), inner.getX(), inner.getY(),
-                              base.darker(recessed ? 0.12f : 0.035f), inner.getX(), inner.getBottom(), false);
+    juce::ColourGradient fill(base.brighter(recessed ? 0.01f : 0.07f), inner.getX(), inner.getY(),
+                              base.darker(recessed ? 0.12f : 0.09f), inner.getX(), inner.getBottom(), false);
+    if (!recessed) fill.addColour(0.42, base);
     g.setGradientFill(fill);
     g.fillRoundedRectangle(inner, radius);
     g.setColour(recessed ? juce::Colours::black.withAlpha(0.65f) : edge.withAlpha(0.95f));
@@ -89,8 +90,9 @@ LookAndFeel::LookAndFeel()
 juce::Font LookAndFeel::getTextButtonFont(juce::TextButton& button, int height)
 {
     const bool numeric = static_cast<bool>(button.getProperties().getWithDefault("studioNumeric", false));
+    const bool primary = static_cast<bool>(button.getProperties().getWithDefault("studioPrimary", false));
     const auto size = juce::jlimit(11.0f, 15.5f, static_cast<float>(height) * 0.54f);
-    return numeric ? mono(size) : font(size, button.getToggleState());
+    return numeric ? mono(size) : font(size, button.getToggleState() || primary);
 }
 
 juce::Font LookAndFeel::getComboBoxFont(juce::ComboBox& box)
@@ -105,12 +107,13 @@ void LookAndFeel::drawButtonBackground(juce::Graphics& g, juce::Button& button, 
 {
     auto bounds = button.getLocalBounds().toFloat().reduced(0.75f);
     const bool selected = button.getToggleState();
+    const bool primary = static_cast<bool>(button.getProperties().getWithDefault("studioPrimary", false));
     if (down) bounds = bounds.reduced(0.8f);
-    auto colour = background;
+    auto colour = primary ? amber : background;
     if (hover) colour = colour.brighter(selected ? 0.07f : 0.14f);
     if (down) colour = colour.darker(0.15f);
     if (!button.isEnabled()) colour = colour.interpolatedWith(well, 0.66f);
-    if (selected && button.isEnabled())
+    if ((selected || primary) && button.isEnabled())
     {
         g.setColour(colour.withAlpha(0.15f));
         g.fillRoundedRectangle(bounds.expanded(0.6f), 6.0f);
@@ -131,7 +134,9 @@ void LookAndFeel::drawButtonBackground(juce::Graphics& g, juce::Button& button, 
 void LookAndFeel::drawButtonText(juce::Graphics& g, juce::TextButton& button, bool, bool down)
 {
     const auto f = getTextButtonFont(button, button.getHeight());
-    const auto colour = button.findColour(button.getToggleState() ? juce::TextButton::textColourOnId : juce::TextButton::textColourOffId);
+    const bool primary = static_cast<bool>(button.getProperties().getWithDefault("studioPrimary", false));
+    const auto colour = primary ? (button.isEnabled() ? chassis : secondary)
+                                : button.findColour(button.getToggleState() ? juce::TextButton::textColourOnId : juce::TextButton::textColourOffId);
     g.setColour(colour.withMultipliedAlpha(button.isEnabled() ? 1.0f : 0.42f));
     g.setFont(f);
     auto area = button.getLocalBounds().reduced(3, 1);
@@ -193,8 +198,10 @@ void LookAndFeel::drawLinearSlider(juce::Graphics& g, int x, int y, int width, i
                                    float, float, juce::Slider::SliderStyle, juce::Slider& slider)
 {
     const float mid = static_cast<float>(y) + height * 0.5f;
-    const auto track = juce::Rectangle<float>(static_cast<float>(x), mid - 2.5f, static_cast<float>(width), 5.0f);
-    surface(g, track, chassis, 2.5f, true);
+    const bool preview = slider.getName() == "previewPosition";
+    const float trackHeight = preview ? 7.0f : 5.0f;
+    const auto track = juce::Rectangle<float>(static_cast<float>(x), mid - trackHeight * 0.5f, static_cast<float>(width), trackHeight);
+    surface(g, track, chassis, trackHeight * 0.5f, true);
     if (slider.getName() == "waveformScroll")
     {
         const auto fraction = juce::jlimit(0.0f, 1.0f, static_cast<float>(slider.getProperties().getWithDefault("visibleFraction", 1.0f)));
@@ -206,14 +213,19 @@ void LookAndFeel::drawLinearSlider(juce::Graphics& g, int x, int y, int width, i
     const auto active = slider.findColour(juce::Slider::trackColourId).withMultipliedAlpha(slider.isEnabled() ? 1.0f : 0.3f);
     const auto thumb = juce::jlimit(track.getX(), track.getRight(), sliderPos);
     g.setColour(active.withAlpha(0.9f));
-    g.fillRoundedRectangle(track.withWidth(thumb - track.getX()), 2.5f);
+    g.fillRoundedRectangle(track.withWidth(thumb - track.getX()), trackHeight * 0.5f);
     const float radius = slider.isMouseOver() || slider.isMouseButtonDown() ? 5.8f : 4.6f;
     g.setColour(chassis);
     g.fillEllipse(thumb-radius-1, mid-radius-1, 2*radius+2, 2*radius+2);
-    g.setColour(slider.getName() == "sensitivity" ? amber : secondary);
+    g.setColour(slider.getName() == "sensitivity" || preview ? amber : secondary);
     g.fillEllipse(thumb-radius, mid-radius, radius*2, radius*2);
     g.setColour(juce::Colours::white.withAlpha(0.18f));
     g.drawEllipse(thumb-radius, mid-radius, radius*2, radius*2, 0.8f);
+    if (preview && slider.hasKeyboardFocus(true))
+    {
+        g.setColour(amber.withAlpha(0.75f));
+        g.drawRoundedRectangle(track.expanded(2.0f), trackHeight * 0.5f + 2.0f, 1.0f);
+    }
 }
 
 void LookAndFeel::drawRotarySlider(juce::Graphics& g, int x, int y, int width, int height, float proportion,
@@ -246,8 +258,8 @@ void LookAndFeel::drawRotarySlider(juce::Graphics& g, int x, int y, int width, i
     juce::ColourGradient rim(juce::Colour(0xff464a52), dial.getTopLeft(), juce::Colour(0xff090a0c), dial.getBottomRight(), false);
     g.setGradientFill(rim); g.fillEllipse(dial.expanded(1.0f));
     auto face = dial.reduced(1.2f);
-    juce::ColourGradient metal(juce::Colour(0xff34373f), face.getTopLeft(), juce::Colour(0xff16181d), face.getBottomRight(), false);
-    metal.addColour(0.52, juce::Colour(0xff22252c));
+    juce::ColourGradient metal(juce::Colour(0xff414852), face.getTopLeft(), juce::Colour(0xff191e25), face.getBottomRight(), false);
+    metal.addColour(0.52, juce::Colour(0xff2a3039));
     g.setGradientFill(metal); g.fillEllipse(face);
     // A low-contrast machined finish gives the cap its tactile radial character.
     for(int i=0;i<40;++i)

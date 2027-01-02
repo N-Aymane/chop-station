@@ -4,7 +4,7 @@
 
 Chop Station is a native JUCE sampler instrument that turns imported audio into playable slices, with optional offline AI separation into drums, bass, vocals and other instruments. Windows x64 VST3 and standalone are the tested build targets. macOS VST3 and AU are configured for later platform builds.
 
-![Chop Station Windows editor and stem mixer](docs/chop-station-preview.png)
+![Chop Station Windows editor with full-audio transport, waveform and stem mixer](reports/testing/full-audio-transport/editor-preview-final.png)
 
 **[Download the Windows installer (.exe)](https://github.com/N-Aymane/chop-station/releases/latest/download/ChopStation-Windows-x64-Setup.exe)** · [Watch the real-music AI demonstration](https://github.com/N-Aymane/chop-station/releases/download/v0.1.0/Chop-Station-AI-Test-1921.mp4)
 
@@ -25,6 +25,7 @@ The [v0.1.0 VST3 ZIP](https://github.com/N-Aymane/chop-station/releases/download
 
 - Graphite studio interface with tactile pads, precision rotary controls, a dedicated waveform toolbar, colored stem meters and responsive layouts.
 - WAV and MP3 import, waveform zoom, tempo/key estimates, and smart, equal-grid or manual slicing.
+- Full-audio audition in the editor, with play/pause, stop, position seeking and elapsed/total time. Listen to the original mix or focused stem continuously at its original speed, independently of the pads.
 - Four banks of 16 pads, MIDI Learn, velocity and full-level modes, and 32 preallocated stereo voices.
 - Mono pads toggle for sample-chopping performances where a new pad cuts off previous pads with a short click-prevention fade.
 - Per-pad playback mode, choke group, pitch, granular stretch, filter, drive, envelope, volume, pan and output routing.
@@ -68,6 +69,8 @@ The optional local AI build uses the ONNX Runtime 1.23.2 x64 distribution at `de
 ## Workflow
 
 1. Drop a WAV or MP3 onto the editor or select **Import audio**. Import and analysis run in the background.
+
+   To hear the entire file before chopping, select **Play full** in the waveform transport. Pause or stop at any time, and use the position slider to choose a different start point. The transport follows the focused original mix or separated stem and uses the master stereo output. Trigger a pad to return to chopped playback.
 2. Choose Smart or Grid chop, change the grid count or sensitivity, or use Manual. Drag an interior marker to move it. Right-click the waveform to add or delete a marker. Zero-crossing snap defaults to on.
 3. Play the active bank of pads with the mouse or MIDI notes 36–51. Use **MIDI learn** for custom controller notes, or select a controller template. Shift-drag a pad to export its raw WAV slice.
 4. Set the selected pad's playback mode, reverse, pitch, stretch, filter, choke group, envelope, level, pan or stereo output.

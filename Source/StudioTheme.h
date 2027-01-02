@@ -4,17 +4,17 @@
 
 namespace chop::studio
 {
-inline const auto chassis = juce::Colour(0xff0d0e11);
-inline const auto well = juce::Colour(0xff14161a);
-inline const auto raised = juce::Colour(0xff1e2128);
-inline const auto edge = juce::Colour(0xff373a42);
-inline const auto ink = juce::Colour(0xffdce0e5);
-inline const auto secondary = juce::Colour(0xffa3a8b1);
-inline const auto muted = juce::Colour(0xff747b86);
-inline const auto amber = juce::Colour(0xffe89b4a);
+inline const auto chassis = juce::Colour(0xff0e1013);
+inline const auto well = juce::Colour(0xff171a20);
+inline const auto raised = juce::Colour(0xff252a32);
+inline const auto edge = juce::Colour(0xff414955);
+inline const auto ink = juce::Colour(0xffe7ebf1);
+inline const auto secondary = juce::Colour(0xffb1bac7);
+inline const auto muted = juce::Colour(0xff838d9b);
+inline const auto amber = juce::Colour(0xffeba250);
 inline const auto white = juce::Colour(0xfff7f8fa);
 inline const std::array<juce::Colour, 5> stemColours {
-    amber, juce::Colour(0xffe89b4a), juce::Colour(0xff3b82f6),
+    amber, amber, juce::Colour(0xff3b82f6),
     juce::Colour(0xff10b981), juce::Colour(0xffef4444)
 };
 

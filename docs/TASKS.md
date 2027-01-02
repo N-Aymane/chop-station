@@ -15,6 +15,7 @@
 - [ ] P1 08 / P2 09 — Callback allocation instrumentation, GUI performance, host timing and remix workload measurements. Performance + QA.
 - [x] P2 10 — Show failed import/preset/export feedback and check temporary preset writes before replacing target. CTO/UI (`Source/Editor.cpp`). Compiled, layout smoke passed, independently reviewed; interactive failure-dialog and disk-full host testing remain pending.
 - [ ] P2 11–13 — Accessible controls, edit recovery and calibrated meters. UI/producer.
+- [x] Product request — Full-audio audition and graphite visual refresh. Audio/UI/QA/CTO; whole original/focused stem transport, pause/resume/seek/stop, separate preview cursor and time ruler, sample-accurate MIDI interruption and preserved preset state. Build, regression, layout and plugin validation passed. See [feature report](../reports/audits/full-audio-transport.md). Actual host and listening checks remain pending.
 - [ ] P3 automation and musical quality experiments.
 - [ ] P4 licensing, host/platform matrix, package validation and release approval.
 

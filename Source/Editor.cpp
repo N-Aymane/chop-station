@@ -39,10 +39,13 @@ float slicePeak(const AudioSource& source, const Pad& pad)
     const int end = juce::jlimit(first, last, static_cast<int>((pad.end - 1) / samples * source.peaks.size()));
     return *std::max_element(source.peaks.begin() + first, source.peaks.begin() + end + 1);
 }
-juce::String sampleTime(int sample, double rate)
+juce::String sampleTime(int sample, double rate, bool fine = false)
 {
     const int seconds = static_cast<int>(sample / rate);
-    return juce::String(seconds / 60) + ":" + juce::String(seconds % 60).paddedLeft('0',2);
+    auto time = juce::String(seconds / 60) + ":" + juce::String(seconds % 60).paddedLeft('0',2);
+    if (fine)
+        time += "." + juce::String(static_cast<int>(sample / rate * 100.0) % 100).paddedLeft('0',2);
+    return time;
 }
 
 bool writePresetFile(const juce::File& target, const juce::MemoryBlock& bytes)
@@ -71,6 +74,64 @@ Editor::Editor(Processor& p) : AudioProcessorEditor(p), processor(p)
     exportMidi.setTooltip("Stop recording, then drag the MIDI performance to the DAW");
     exportAudio.setTooltip("Export the selected WAV slice");
     for (auto* c : {&open,&half,&twice,&sync,&level,&learn,&smart,&grid,&manual,&snap,&rechop,&beatKit,&zoomOut,&zoomIn,&reverse,&gate,&exportAudio,&record,&exportMidi,&preset,&split,&original}) addAndMakeVisible(*c);
+
+    previewPlay.setName("Play full audio");
+    previewPlay.setTitle("Play or pause full audio");
+    previewPlay.setTooltip("Play the entire focused audio from the selected position, independently of the chop pads.");
+    previewPlay.getProperties().set("studioPrimary",true);
+    previewStop.setName("Stop full audio");
+    previewStop.setTitle("Stop full audio");
+    previewStop.setTooltip("Stop full audio playback and return to the beginning.");
+    previewPlay.onClick = [this] { togglePreview(); };
+    previewStop.onClick = [this] {
+        processor.stopPreview();
+        previewAwaitingReset = processor.previewSample() >= 0;
+        previewSeekArmed = false;
+        previewPosition.setValue(0,juce::dontSendNotification);
+        repaint(previewArea);
+    };
+    previewPosition.setName("previewPosition");
+    previewPosition.setTitle("Full audio playback position");
+    previewPosition.setTooltip("Select a position in the entire focused audio. Drag while playing to seek when released.");
+    previewPosition.setSliderStyle(juce::Slider::LinearHorizontal);
+    previewPosition.setRange(0.0,1.0,0.0);
+    previewPosition.setTextBoxStyle(juce::Slider::NoTextBox,true,0,0);
+    previewPosition.setColour(juce::Slider::trackColourId,studio::amber);
+    previewPosition.setWantsKeyboardFocus(true);
+    previewPosition.textFromValueFunction = [this](double fraction) {
+        const auto state = processor.snapshot();
+        if (const auto* source = state->focusedAudio())
+            return sampleTime(static_cast<int>(fraction * source->audio.getNumSamples()),source->sampleRate);
+        return juce::String("0:00");
+    };
+    previewPosition.onDragStart = [this] {
+        refreshPreviewSource(*processor.snapshot());
+        previewDragging = true;
+    };
+    previewPosition.onValueChange = [this] {
+        if (!previewDragging) seekPreview();
+        repaint(previewArea);
+    };
+    previewPosition.onDragEnd = [this] {
+        previewDragging = false;
+        seekPreview();
+    };
+    previewStatus.setTitle("Full audio playback status");
+    previewStatus.setFont(studio::font(11.5f,true));
+    previewStatus.setJustificationType(juce::Justification::centredLeft);
+    previewStatus.setColour(juce::Label::textColourId,studio::secondary);
+    previewTime.setTitle("Elapsed and total audio duration");
+    previewTime.setFont(studio::mono(13.5f));
+    previewTime.setJustificationType(juce::Justification::centredRight);
+    previewTime.setColour(juce::Label::textColourId,studio::ink);
+    previewStatus.setInterceptsMouseClicks(false,false);
+    previewTime.setInterceptsMouseClicks(false,false);
+    addAndMakeVisible(previewPlay);
+    addAndMakeVisible(previewStop);
+    addAndMakeVisible(previewPosition);
+    addAndMakeVisible(previewStatus);
+    addAndMakeVisible(previewTime);
+
     split.onClick=[this]{if(processor.isSeparating())processor.cancelSeparation();else processor.separateStems();};
     original.onClick=[this]{processor.focusSource(0);};
     beatKit.onClick=[this]{processor.generateBeatKit();};
@@ -224,6 +285,103 @@ void Editor::syncInspector()
     for(size_t i=0;i<knobs.size();++i)if(!knobs[i].slider.isMouseButtonDown())knobs[i].slider.setValue(values[i],juce::dontSendNotification);
     filter.setSelectedId(p.filter+1,juce::dontSendNotification);choke.setSelectedId(p.choke+1,juce::dontSendNotification);routing.setSelectedId(p.output+1,juce::dontSendNotification);toggle(reverse,p.reverse);toggle(gate,p.gate);gate.setButtonText(p.gate?"Gate":"One-shot");
 }
+
+int Editor::previewSeekSample(const AudioSource& source) const
+{
+    const int length = source.audio.getNumSamples();
+    const int sample = static_cast<int>(std::lround(previewPosition.getValue() * length));
+    return juce::jlimit(0,std::max(0,length-1),sample);
+}
+
+void Editor::togglePreview()
+{
+    const auto state = processor.snapshot();
+    const auto* source = state->focusedAudio();
+    if (!source || processor.importing()) return;
+    refreshPreviewSource(*state);
+
+    if (!previewAwaitingReset && processor.previewPlaying() && processor.previewSource() == state->focus)
+    {
+        processor.pausePreview();
+        return;
+    }
+
+    int start = previewSeekArmed ? previewSeekSample(*source) : 0;
+    if (!previewAwaitingReset && !previewSeekArmed && processor.previewSource() == state->focus && processor.previewSample() >= 0)
+        start = juce::jlimit(0,std::max(0,source->audio.getNumSamples()-1),processor.previewSample());
+    processor.playPreview(state->focus,start);
+    previewAwaitingReset = false;
+    previewSeekArmed = false;
+}
+
+void Editor::seekPreview()
+{
+    const auto state = processor.snapshot();
+    const auto* source = state->focusedAudio();
+    if (!source || processor.importing()) return;
+    // If the source changed during the gesture, discard the old timeline cue.
+    if (refreshPreviewSource(*state)) return;
+
+    if (!previewAwaitingReset && processor.previewPlaying() && processor.previewSource() == state->focus)
+    {
+        processor.playPreview(state->focus,previewSeekSample(*source));
+        previewSeekArmed = false;
+    }
+    else
+        previewSeekArmed = true;
+}
+
+bool Editor::refreshPreviewSource(const State& state)
+{
+    const auto* source = state.focusedAudio();
+    const bool changed = previewFocus != state.focus || previewGeneration != state.sourceGeneration || previewFocusedAudio != source;
+    if (changed)
+    {
+        // The processor invalidates playback when publishing a different source.
+        // Do not issue another Stop here, because a new Play could already be queued.
+        previewAwaitingReset = processor.previewSource() >= 0 && processor.previewSource() == state.focus;
+        previewFocus = state.focus;
+        previewGeneration = state.sourceGeneration;
+        previewFocusedAudio = source;
+        previewSeekArmed = false;
+        previewPosition.setValue(0,juce::dontSendNotification);
+    }
+    if (processor.previewSample() < 0) previewAwaitingReset = false;
+    return changed;
+}
+
+void Editor::syncPreview(const State& state)
+{
+    refreshPreviewSource(state);
+    const auto* source = state.focusedAudio();
+    const bool available = source && source->audio.getNumSamples() > 0;
+    const bool hasPreview = available && !previewAwaitingReset && processor.previewSource() == state.focus && processor.previewSample() >= 0;
+    const bool playing = hasPreview && processor.previewPlaying();
+    const int length = available ? source->audio.getNumSamples() : 0;
+
+    // A cue set while stopped or paused lives in the editor until Play is pressed.
+    // Keep the slider under the mouse until the user releases it to seek.
+    if (!previewDragging && !previewSeekArmed)
+    {
+        const double fraction = hasPreview ? static_cast<double>(processor.previewSample())/length : 0.0;
+        previewPosition.setValue(juce::jlimit(0.0,1.0,fraction),juce::dontSendNotification);
+    }
+
+    previewPlay.setEnabled(available && !processor.importing());
+    previewPosition.setEnabled(available && !processor.importing());
+    previewStop.setEnabled(available);
+    previewPlay.setButtonText(playing ? "Pause" : hasPreview ? "Resume full" : "Play full");
+    toggle(previewPlay,playing);
+
+    const auto status = !available ? "FULL AUDIO / NO FILE" : playing ? "FULL AUDIO / PLAYING"
+                                        : hasPreview ? "FULL AUDIO / PAUSED" : "FULL AUDIO / READY";
+    previewStatus.setText(status,juce::dontSendNotification);
+    previewStatus.setColour(juce::Label::textColourId,playing ? studio::amber : studio::secondary);
+    const auto readout = available ? sampleTime(static_cast<int>(previewPosition.getValue()*length),source->sampleRate)
+                                     + " / " + sampleTime(length,source->sampleRate) : juce::String("0:00 / 0:00");
+    previewTime.setText(readout,juce::dontSendNotification);
+}
+
 void Editor::timerCallback()
 {
     processor.applyMidiLearn();auto s=processor.snapshot();
@@ -248,6 +406,7 @@ void Editor::timerCallback()
     meterRight = std::max(processor.stereoLevel(1), meterRight * 0.90f);
     scroll.getProperties().set("visibleFraction",1.0f/zoom);
     scroll.setEnabled(zoom > 1.0f);
+    syncPreview(*s);
     toggle(sync,s->sync);toggle(level,s->fullLevel);toggle(learn,processor.learning()>=0);toggle(record,processor.isRecording());toggle(smart,s->mode==ChopMode::smart);toggle(grid,s->mode==ChopMode::grid);toggle(manual,s->mode==ChopMode::manual);toggle(snap,s->snap);for(int i=0;i<4;++i)toggle(banks[static_cast<size_t>(i)],s->bank==i);repaint();
 }
 void Editor::resized(){layoutControls();}
@@ -299,7 +458,14 @@ void Editor::layoutControls()
     zoomOut.setBounds(headerControls.removeFromRight(28));headerControls.removeFromRight(6);
     exportMidi.setBounds(headerControls.removeFromRight(88));headerControls.removeFromRight(6);
     record.setBounds(headerControls.removeFromRight(96));
-    waveCanvas = waveArea.withY(waveHeader.getBottom()).withBottom(waveArea.getBottom()-19).reduced(6,2);
+    previewArea = {waveArea.getX()+6,waveHeader.getBottom()+3,waveArea.getWidth()-12,42};
+    auto previewControls = previewArea.reduced(7,7);
+    previewPlay.setBounds(previewControls.removeFromLeft(105));previewControls.removeFromLeft(6);
+    previewStop.setBounds(previewControls.removeFromLeft(58));previewControls.removeFromLeft(11);
+    previewStatus.setBounds(previewControls.removeFromLeft(135));previewControls.removeFromLeft(9);
+    previewTime.setBounds(previewControls.removeFromRight(136));previewControls.removeFromRight(11);
+    previewPosition.setBounds(previewControls);
+    waveCanvas = waveArea.withY(previewArea.getBottom()+4).withBottom(waveArea.getBottom()-19).reduced(6,2);
     scroll.setBounds(waveArea.getX()+10,waveArea.getBottom()-18,waveArea.getWidth()-20,15);
     auto chop = toolbarArea;
     smart.setBounds(chop.removeFromLeft(100)); chop.removeFromLeft(5);
@@ -400,6 +566,7 @@ void Editor::paint(juce::Graphics& g)
          {waveHeader.getX()+10,waveHeader.getY(),std::max(8,headerEnd-keyWidth-waveHeader.getX()-16),waveHeader.getHeight()},13.5f,studio::secondary);
     text(g,s->focusedAudio()?s->focusedAudio()->key:"--",{headerEnd-keyWidth,waveHeader.getY(),keyWidth,waveHeader.getHeight()},13,studio::amber,juce::Justification::centredRight,false,true);
     g.setColour(studio::edge.withAlpha(0.8f));g.drawHorizontalLine(waveHeader.getBottom(),static_cast<float>(waveArea.getX()+5),static_cast<float>(waveArea.getRight()-5));
+    studio::surface(g,previewArea.toFloat(),studio::raised,6.0f);
     paintWaveform(g,*s);
     text(g,"SENS",{sensitivity.getX()-40,sensitivity.getY(),36,30},11.5f,studio::secondary,juce::Justification::centred);
 
@@ -438,9 +605,13 @@ void Editor::paintWaveform(juce::Graphics& g,const State& s)
     const double visible=1.0/zoom,offset=scroll.getValue()*(1-visible);
     const auto& a=*s.focusedAudio();
     const int n=a.audio.getNumSamples();if(n<=0)return;
-    const float mid=static_cast<float>(inner.getCentreY()+5),height=inner.getHeight()*0.40f;
+    const auto plot=inner.withBottom(inner.getBottom()-15);
+    const float mid=static_cast<float>(plot.getCentreY()),height=plot.getHeight()*0.39f;
     const auto colour=studio::stemColours[static_cast<size_t>(s.focus)];
     auto xFor=[&](int sample){return inner.getX()+static_cast<float>((static_cast<double>(sample)/n-offset)/visible*inner.getWidth());};
+    const int fullSample=processor.previewSample();
+    const bool hasPreview=!previewAwaitingReset && processor.previewSource()==s.focus && fullSample>=0;
+    const bool auditioning=hasPreview && processor.previewPlaying();
     g.saveState();g.reduceClipRegion(inner);
 
     // The grid is in the display, not in the control header or the scroll strip.
@@ -448,11 +619,11 @@ void Editor::paintWaveform(juce::Graphics& g,const State& s)
     {
         const int x=inner.getX()+i*inner.getWidth()/32;
         g.setColour(studio::edge.withAlpha(i%4==0?0.55f:0.22f));
-        g.drawVerticalLine(x,static_cast<float>(inner.getY()),static_cast<float>(inner.getBottom()));
+        g.drawVerticalLine(x,static_cast<float>(plot.getY()),static_cast<float>(plot.getBottom()));
     }
     for(int i=1;i<6;++i)
     {
-        const int y=inner.getY()+i*inner.getHeight()/6;
+        const int y=plot.getY()+i*plot.getHeight()/6;
         g.setColour(studio::edge.withAlpha(i==3?0.5f:0.18f));
         g.drawHorizontalLine(y,static_cast<float>(inner.getX()),static_cast<float>(inner.getRight()));
     }
@@ -462,8 +633,15 @@ void Editor::paintWaveform(juce::Graphics& g,const State& s)
     {
         const float start=juce::jlimit(static_cast<float>(inner.getX()),static_cast<float>(inner.getRight()),xFor(chosen.start));
         const float end=juce::jlimit(start,static_cast<float>(inner.getRight()),xFor(chosen.end));
-        g.setColour(colour.withAlpha(0.095f));
-        g.fillRect(start,static_cast<float>(inner.getY()),end-start,static_cast<float>(inner.getHeight()));
+        g.setColour(colour.withAlpha(auditioning?0.035f:0.095f));
+        g.fillRect(start,static_cast<float>(plot.getY()),end-start,static_cast<float>(plot.getHeight()));
+    }
+
+    if(hasPreview && !previewDragging && !previewSeekArmed)
+    {
+        const float end=juce::jlimit(static_cast<float>(plot.getX()),static_cast<float>(plot.getRight()),xFor(fullSample));
+        g.setColour(studio::amber.withAlpha(0.075f));
+        g.fillRect(static_cast<float>(plot.getX()),static_cast<float>(plot.getY()),end-plot.getX(),static_cast<float>(plot.getHeight()));
     }
 
     // Peak data belongs to the source. Scaling the view has no effect on playback gain.
@@ -481,7 +659,8 @@ void Editor::paintWaveform(juce::Graphics& g,const State& s)
         envelope.lineTo(static_cast<float>(inner.getX()+px),mid+juce::jlimit(0.f,1.f,magnitude/normal)*height);
     }
     envelope.closeSubPath();
-    juce::ColourGradient waveFill(colour.withAlpha(0.78f),static_cast<float>(inner.getX()),static_cast<float>(inner.getY()),colour.withAlpha(0.36f),static_cast<float>(inner.getX()),mid,false);
+    juce::ColourGradient waveFill(colour.withAlpha(0.90f),static_cast<float>(plot.getX()),static_cast<float>(plot.getY()),colour.withAlpha(0.38f),static_cast<float>(plot.getX()),mid,false);
+    waveFill.addColour(0.5,colour.withAlpha(0.52f));
     g.setGradientFill(waveFill);g.fillPath(envelope);
     g.setColour(colour.withAlpha(0.9f));g.strokePath(envelope,juce::PathStrokeType(0.55f));
     g.setColour(colour.withAlpha(0.52f));g.drawHorizontalLine(static_cast<int>(mid),static_cast<float>(inner.getX()),static_cast<float>(inner.getRight()));
@@ -496,8 +675,9 @@ void Editor::paintWaveform(juce::Graphics& g,const State& s)
         if(x<float(inner.getX())||x>=float(inner.getRight()))continue;
         const bool selectedMarker=i==selected;
         const auto markerColour=selectedMarker?studio::white:colour;
-        g.setColour(markerColour.withAlpha(selectedMarker?0.96f:0.72f));
-        g.drawVerticalLine(static_cast<int>(x),static_cast<float>(inner.getY()),static_cast<float>(inner.getBottom()));
+        g.setColour(markerColour.withAlpha(auditioning ? (selectedMarker?0.62f:0.38f) : (selectedMarker?0.96f:0.72f)));
+        g.drawVerticalLine(static_cast<int>(x),static_cast<float>(plot.getY()),static_cast<float>(plot.getBottom()));
+        if(auditioning&&!selectedMarker)continue;
         if(!selectedMarker&&xFor(p.end)-x<21.0f)continue;
         const int flagX=juce::jlimit(inner.getX(),inner.getRight()-21,static_cast<int>(x));
         const float y=static_cast<float>(inner.getY()+2);
@@ -510,11 +690,35 @@ void Editor::paintWaveform(juce::Graphics& g,const State& s)
         g.setColour(markerColour);g.fillPath(flag);
         text(g,juce::String(s.mode==ChopMode::beatKit?i%16+1:i+1),{flagX,static_cast<int>(y),21,13},11,studio::chassis,juce::Justification::centred,true,true);
     }
-    const int play=processor.playhead();
-    if(play>=0&&processor.playheadSource()==s.focus)
+    const bool showPreviewCue=hasPreview || previewSeekArmed || previewDragging;
+    const int play=showPreviewCue ? (previewSeekArmed || previewDragging ? previewSeekSample(a) : fullSample) : processor.playhead();
+    if(play>=0&&(showPreviewCue || processor.playheadSource()==s.focus))
     {
         const float x=xFor(play);
-        if(x>=inner.getX()&&x<inner.getRight()) {g.setColour(studio::amber);g.drawVerticalLine(static_cast<int>(x),static_cast<float>(inner.getY()),static_cast<float>(inner.getBottom()));}
+        if(x>=plot.getX()&&x<plot.getRight())
+        {
+            g.setColour(showPreviewCue?studio::white:studio::amber);
+            if(showPreviewCue)
+            {
+                g.drawLine(x,static_cast<float>(plot.getY()),x,static_cast<float>(plot.getBottom()),1.7f);
+                juce::Path pointer;
+                pointer.addTriangle(x-4.0f,static_cast<float>(plot.getBottom()),x+4.0f,static_cast<float>(plot.getBottom()),x,static_cast<float>(plot.getBottom()-6));
+                g.fillPath(pointer);
+            }
+            else g.drawVerticalLine(static_cast<int>(x),static_cast<float>(plot.getY()),static_cast<float>(plot.getBottom()));
+        }
+    }
+    // Keep timeline positions readable when zooming and while previewing an unchopped source.
+    g.setColour(studio::edge.withAlpha(0.8f));
+    g.drawHorizontalLine(plot.getBottom(),static_cast<float>(plot.getX()),static_cast<float>(plot.getRight()));
+    for(int i=0;i<=4;++i)
+    {
+        const int x=plot.getX()+i*plot.getWidth()/4;
+        const int sample=juce::jlimit(0,n,static_cast<int>(std::lround((offset+visible*i/4.0)*n)));
+        const int labelWidth=65;
+        const int labelX=juce::jlimit(plot.getX(),plot.getRight()-labelWidth,x-labelWidth/2);
+        const auto alignment=i==0?juce::Justification::centredLeft:i==4?juce::Justification::centredRight:juce::Justification::centred;
+        text(g,sampleTime(sample,a.sampleRate,visible*n/a.sampleRate<5.0),{labelX,plot.getBottom()+1,labelWidth,13},10.5f,studio::secondary,alignment,false,true);
     }
     g.restoreState();
 }

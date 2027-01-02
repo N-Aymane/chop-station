@@ -213,6 +213,194 @@ bool restoreState(chop::Processor& processor, const juce::MemoryBlock& bytes)
     return processor.restoreState(bytes.getData(), static_cast<int>(bytes.getSize()));
 }
 
+std::shared_ptr<chop::AudioSource> makePreviewSource(int channels, int rate, float sign = 1.0f)
+{
+    constexpr int frames = 4096;
+    auto source = std::make_shared<chop::AudioSource>();
+    source->name = "Whole audio preview fixture";
+    source->sampleRate = rate;
+    source->audio.setSize(channels, frames);
+    for (int frame = 0; frame < frames; ++frame)
+        for (int channel = 0; channel < channels; ++channel)
+        {
+            // Ramps reveal skipped/repeated samples, channel swaps and accidental pad effects.
+            const float value = 0.1f + static_cast<float>(frame) * 0.00008f;
+            source->audio.setSample(channel, frame, sign * (channel == 0 ? value : -value * 0.5f));
+        }
+    return source;
+}
+
+bool previewBlockMatches(const juce::AudioBuffer<float>& audio, const chop::AudioSource& source,
+                         double position, double hostRate)
+{
+    const int frames = source.audio.getNumSamples();
+    const double step = source.sampleRate / hostRate;
+    for (int sample = 0; sample < audio.getNumSamples(); ++sample, position += step)
+        for (int channel = 0; channel < audio.getNumChannels(); ++channel)
+        {
+            float expected = 0.0f;
+            if (channel < 2 && position < frames)
+            {
+                const int sourceChannel = std::min(channel, source.audio.getNumChannels() - 1);
+                const int index = static_cast<int>(position);
+                const int next = std::min(index + 1, frames - 1);
+                const float fraction = static_cast<float>(position - index);
+                const auto a = source.audio.getSample(sourceChannel, index);
+                const auto b = source.audio.getSample(sourceChannel, next);
+                expected = a + (b - a) * fraction;
+            }
+            const float actual = audio.getSample(channel, sample);
+            if (!std::isfinite(actual) || std::abs(actual - expected) > 2.0e-6f) return false;
+        }
+    return true;
+}
+
+bool silentAudio(const juce::AudioBuffer<float>& audio)
+{
+    if (!finiteAudio(audio)) return false;
+    for (int channel = 0; channel < audio.getNumChannels(); ++channel)
+        if (audio.getMagnitude(channel, 0, audio.getNumSamples()) > 1.0e-7f) return false;
+    return true;
+}
+
+bool testWholeAudioPreview()
+{
+    constexpr int hostRate = 48000;
+    bool ok = true;
+    for (const int channels : {1, 2})
+    {
+        auto source = makePreviewSource(channels, channels == 1 ? 24000 : 96000);
+        auto stem = makePreviewSource(2, static_cast<int>(source->sampleRate), -1.0f);
+        chop::Processor processor;
+        processor.update([&](chop::State& state) {
+            state.source = source;
+            state.stems.fill(stem);
+            state.stemMute.fill(true);
+            state.count = 2;
+            for (int index = 0; index < 2; ++index)
+            {
+                auto& pad = state.pads[static_cast<size_t>(index)];
+                pad.start = index * 64;
+                pad.end = (index + 1) * 64;
+                pad.gain = 0.0f;
+                pad.pitch = 12.0f;
+                pad.reverse = true;
+                pad.drive = 1.0f;
+            }
+        });
+        juce::MemoryBlock before;
+        processor.getStateInformation(before);
+        auto layout = processor.getBusesLayout();
+        layout.outputBuses.set(1, juce::AudioChannelSet::stereo());
+        if (!check(processor.setBusesLayout(layout), "Enable auxiliary bus for whole-audio preview")) return false;
+        processor.prepareToPlay(hostRate, 512);
+        juce::AudioBuffer<float> audio(processor.getTotalNumOutputChannels(), 512);
+        juce::MidiBuffer midi;
+        const double step = source->sampleRate / hostRate;
+
+        processor.playPreview(0);
+        double position = 0.0;
+        bool correct = true;
+        constexpr int blocks[] = {64, 512, 7, 128};
+        int block = 0;
+        while (position < source->audio.getNumSamples())
+        {
+            audio.setSize(processor.getTotalNumOutputChannels(), blocks[block++ % 4]);
+            processor.processBlock(audio, midi);
+            correct &= previewBlockMatches(audio, *source, position, hostRate);
+            position += audio.getNumSamples() * step;
+            if (position < source->audio.getNumSamples())
+                correct &= processor.previewPlaying() && processor.previewSource() == 0
+                    && processor.previewSample() == static_cast<int>(position);
+        }
+        ok &= check(correct, channels == 1 ? "Whole mono audio at 24-to-48 kHz crosses chops, plays raw to master stereo"
+                                            : "Whole stereo audio at 96-to-48 kHz crosses chops, plays raw to master stereo");
+        processor.processBlock(audio, midi);
+        ok &= check(silentAudio(audio) && !processor.previewPlaying() && processor.previewSample() == -1
+                    && processor.previewSource() == -1 && processor.playhead() == -1 && processor.playheadSource() == -1
+                    && !processor.padActive(0), "Natural end stops preview, clears playhead and leaves pads inactive");
+
+        audio.setSize(processor.getTotalNumOutputChannels(), 512);
+        processor.playPreview(0, 256);
+        processor.processBlock(audio, midi);
+        const auto resume = processor.previewSample();
+        ok &= check(previewBlockMatches(audio, *source, 256.0, hostRate) && resume == 256 + static_cast<int>(512 * step),
+                    "Preview starts at selected source frame");
+        processor.pausePreview();
+        processor.processBlock(audio, midi);
+        ok &= check(silentAudio(audio) && !processor.previewPlaying() && processor.previewSource() == 0
+                    && processor.previewSample() == resume, "Pause is silent and retains the next source frame");
+        processor.playPreview(0, resume);
+        processor.processBlock(audio, midi);
+        ok &= check(previewBlockMatches(audio, *source, static_cast<double>(resume), hostRate), "Preview resumes at paused frame");
+        processor.playPreview(0, 2048);
+        processor.processBlock(audio, midi);
+        ok &= check(previewBlockMatches(audio, *source, 2048.0, hostRate), "Seek during preview starts at requested frame");
+        processor.stopPreview();
+        processor.processBlock(audio, midi);
+        ok &= check(silentAudio(audio) && !processor.previewPlaying() && processor.previewSample() == -1
+                    && processor.previewSource() == -1 && processor.playhead() == -1 && processor.playheadSource() == -1,
+                    "Stop silences preview and resets transport");
+
+        processor.playPreview(1, 256);
+        processor.processBlock(audio, midi);
+        ok &= check(previewBlockMatches(audio, *stem, 256.0, hostRate) && processor.previewSource() == 1,
+                    "Entire stem preview uses raw stem, even with stem mixer muted");
+        processor.playPreview(99);
+        processor.processBlock(audio, midi);
+        ok &= check(silentAudio(audio) && !processor.previewPlaying() && processor.previewSample() == -1
+                    && processor.previewSource() == -1, "Invalid preview source stops existing preview safely");
+        processor.playPreview(0, -999);
+        processor.processBlock(audio, midi);
+        ok &= check(previewBlockMatches(audio, *source, 0.0, hostRate), "Out-of-range negative seek begins at first frame");
+        juce::MemoryBlock duringPreview;
+        processor.getStateInformation(duringPreview);
+        ok &= check(before.getSize() > 0 && before == duringPreview, "Preview activity leaves v4 serialized project and pad settings byte-identical");
+        if (!check(restoreState(processor, makeStateFixture(4)), "Replace project during active preview")) return false;
+        processor.processBlock(audio, midi);
+        ok &= check(silentAudio(audio) && !processor.previewPlaying() && processor.previewSample() == -1
+                    && processor.previewSource() == -1, "Restoring different source clears active preview");
+
+        processor.playPreview(0, 20);
+        if (!check(restoreState(processor, makeStateFixture(4)), "Replace project before queued preview begins")) return false;
+        processor.processBlock(audio, midi);
+        ok &= check(silentAudio(audio) && !processor.previewPlaying() && processor.previewSource() == -1,
+                    "Queued preview does not start on replacement project");
+        processor.playPreview(0);
+        processor.processBlock(audio, midi);
+        constexpr int noteOffset = 64;
+        midi.addEvent(juce::MidiMessage::controllerEvent(1, 120, 0), noteOffset);
+        processor.processBlock(audio, midi);
+        bool previewBeforePanic = true;
+        for (int sample = 0; sample < noteOffset; ++sample)
+            for (int channel = 0; channel < 2; ++channel)
+                previewBeforePanic &= std::abs(audio.getSample(channel, sample) - 0.25f) < 2.0e-6f;
+        ok &= check(previewBeforePanic && !processor.previewPlaying()
+                    && audio.getMagnitude(0, noteOffset, audio.getNumSamples() - noteOffset) < 1.0e-7f,
+                    "MIDI all-sound-off stops preview at the event offset");
+        processor.playPreview(0);
+        processor.processBlock(audio, midi);
+        midi.addEvent(juce::MidiMessage::noteOn(1, 36, static_cast<juce::uint8>(127)), noteOffset);
+        processor.processBlock(audio, midi);
+        bool previewBeforeNote = true;
+        for (int sample = 0; sample < noteOffset; ++sample)
+            for (int channel = 0; channel < 2; ++channel)
+                previewBeforeNote &= std::abs(audio.getSample(channel, sample) - 0.25f) < 2.0e-6f;
+        ok &= check(!processor.previewPlaying() && processor.previewSample() == -1 && processor.padActive(0)
+                    && previewBeforeNote && finiteAudio(audio) && audio.getSample(0, noteOffset) < 0.25f
+                    && audio.getMagnitude(0, noteOffset, audio.getNumSamples() - noteOffset) > 0.001f,
+                    "Mid-block MIDI pad interrupts preview at note offset and uses the restored chop");
+        processor.releaseResources();
+        processor.prepareToPlay(hostRate, 512);
+        processor.playPreview(0);
+        processor.processBlock(audio, midi);
+        processor.releaseResources();
+        ok &= check(!processor.previewPlaying() && processor.previewSample() == -1 && processor.previewSource() == -1,
+                    "Release resources resets preview");
+    }
+    return ok;
+}
+
 bool testMalformedInputs()
 {
     bool ok = true;
@@ -386,6 +574,7 @@ int main(int argc, char** argv)
     if (argc == 2 && juce::String(argv[1]) == "--matrix")
     {
         bool ok = testRenderMatrix();
+        ok &= testWholeAudioPreview();
         ok &= testMalformedInputs();
         ok &= testStemInputValidation();
         return ok ? 0 : 1;
